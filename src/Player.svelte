@@ -1258,10 +1258,30 @@
         ontimeupdate={progress}
         onwaiting={() => audio.pause()}
         onplay={() => {
+          if (miniActive) {
+            handoffPausing = true;
+            video.pause();
+            audio?.pause();
+            paused = true;
+            queueMicrotask(() => {
+              handoffPausing = false;
+            });
+            return;
+          }
           paused = false;
           controls();
         }}
         onplaying={() => {
+          if (miniActive) {
+            handoffPausing = true;
+            video.pause();
+            audio?.pause();
+            paused = true;
+            queueMicrotask(() => {
+              handoffPausing = false;
+            });
+            return;
+          }
           paused = false;
           controls();
           if (split) {

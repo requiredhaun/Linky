@@ -1,6 +1,6 @@
 {
   "productName": "Linky",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "identifier": "app.linky.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -31,7 +31,14 @@
     "icon": ["icons/icon.ico"],
     "resources": ["bin/*.exe", "bin/*.dll"],
     "windows": {
-      "nsis": { "languages": ["Russian"], "compression": "zlib" },
+      "nsis": {
+        "languages": ["Russian"],
+        "compression": "zlib",
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp"
+      },
       "webviewInstallMode": { "type": "downloadBootstrapper" }
     }
   }

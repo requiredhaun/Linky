@@ -82,10 +82,11 @@ async function encodeSignal(prefix: "LINKY1" | "LINKY2", desc: RTCSessionDescrip
   try {
     if (typeof CompressionStream !== "undefined") {
       const cs = new CompressionStream("deflate-raw");
+      const readPromise = new Response(cs.readable).arrayBuffer();
       const writer = cs.writable.getWriter();
       await writer.write(raw);
       await writer.close();
-      const buf = await new Response(cs.readable).arrayBuffer();
+      const buf = await readPromise;
       return `${prefix}-Z-${toBase64Url(new Uint8Array(buf))}`;
     }
   } catch {}
@@ -101,10 +102,11 @@ async function decodeSignal(code: string): Promise<RTCSessionDescriptionInit> {
   let text: string;
   if (mode === "Z") {
     const ds = new DecompressionStream("deflate-raw");
+    const readPromise = new Response(ds.readable).arrayBuffer();
     const writer = ds.writable.getWriter();
     await writer.write(new Uint8Array(bytes));
     await writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
+    const buf = await readPromise;
     text = new TextDecoder().decode(buf);
   } else {
     text = new TextDecoder().decode(bytes);
@@ -217,13 +219,13 @@ export function sendChat(text: string) {
 }
 
 export async function createRoom(): Promise<string> {
+  const conn = createPeer();
   p2p.error = "";
   p2p.role = "host";
   p2p.status = "creating";
   p2p.inviteCode = "";
   p2p.answerCode = "";
   try {
-    const conn = createPeer();
     const channel = conn.createDataChannel("linky-sync", { ordered: true });
     wireChannel(channel);
     const offer = await conn.createOffer();
@@ -255,14 +257,14 @@ export async function acceptAnswer(answerCode: string): Promise<void> {
 }
 
 export async function joinRoom(inviteCode: string): Promise<string> {
+  const offer = await decodeSignal(inviteCode);
+  const conn = createPeer();
   p2p.error = "";
   p2p.role = "guest";
   p2p.status = "connecting";
   p2p.inviteCode = "";
   p2p.answerCode = "";
   try {
-    const offer = await decodeSignal(inviteCode);
-    const conn = createPeer();
     conn.ondatachannel = (ev) => wireChannel(ev.channel);
     await conn.setRemoteDescription(offer);
     const answer = await conn.createAnswer();

@@ -77,7 +77,7 @@ pub async fn mini_window(
             .current_monitor()?
             .or(main.primary_monitor()?)
             .ok_or_else(|| anyhow::anyhow!("Нет монитора"))?;
-        let (base_w, base_h) = if expanded { (404., 278.) } else { (404., 132.) };
+        let (base_w, base_h) = if expanded { (416., 234.) } else { (404., 116.) };
         let panel = match app.get_webview_window("mini") {
             Some(panel) => panel,
             None => WebviewWindowBuilder::new(&app, "mini", WebviewUrl::App("index.html".into()))
@@ -124,6 +124,33 @@ pub async fn mini_window(
     }
     .await;
     result.map_err(|e| e.to_string())
+}
+
+pub fn clamp_mini(window: &tauri::Window) {
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let Ok(size) = window.outer_size() else {
+        return;
+    };
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let area = monitor.work_area();
+    let min_x = area.position.x;
+    let min_y = area.position.y;
+    let max_x = area.position.x + (area.size.width as i32 - size.width as i32).max(0);
+    let max_y = area.position.y + (area.size.height as i32 - size.height as i32).max(0);
+    let clamped_x = pos.x.clamp(min_x, max_x);
+    let clamped_y = pos.y.clamp(min_y, max_y);
+    if clamped_x != pos.x || clamped_y != pos.y {
+        let _ = window.set_position(PhysicalPosition::new(clamped_x, clamped_y));
+    }
 }
 
 #[tauri::command]

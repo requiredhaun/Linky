@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     Heart,
     Pause,
@@ -22,9 +23,13 @@
   import logo from "../Linky.png";
   import type Hls from "hls.js";
 
+  const win = getCurrentWindow();
   const channel = new BroadcastChannel(channelName);
   let model = $state<PanelState>();
   let videoMode = $state(true);
+  let hovered = $state(false);
+  let dragStart: { x: number; y: number } | null = null;
+  let dragged = false;
   let videoEl = $state<HTMLVideoElement | null>(null);
   let audioEl = $state<HTMLAudioElement | null>(null);
   let localPaused = $state(true);
@@ -93,6 +98,36 @@
     syncBack(false);
     stopMedia();
     send("restore");
+  }
+
+  function onStagePointerDown(e: PointerEvent) {
+    if (e.button !== 0) return;
+    dragStart = { x: e.clientX, y: e.clientY };
+    dragged = false;
+  }
+
+  function onStagePointerMove(e: PointerEvent) {
+    if (!dragStart || dragged) return;
+    if (
+      Math.abs(e.clientX - dragStart.x) > 4 ||
+      Math.abs(e.clientY - dragStart.y) > 4
+    ) {
+      dragged = true;
+      dragStart = null;
+      void win.startDragging().catch(() => {});
+    }
+  }
+
+  function onStagePointerUp() {
+    dragStart = null;
+  }
+
+  function onStageClick() {
+    if (dragged) {
+      dragged = false;
+      return;
+    }
+    togglePlay();
   }
 
   function doDismiss() {
@@ -341,7 +376,17 @@
 
 {#if model}
   {@const v = model.video}
-  <section class:top={model.top} class:video-mode={videoMode}>
+  <section
+    class:top={model.top}
+    class:video-mode={videoMode}
+    class:hovered
+    role="group"
+    onpointerenter={() => (hovered = true)}
+    onpointerleave={() => {
+      hovered = false;
+      dragStart = null;
+    }}
+  >
     <!-- Live video stage (stays mounted even in compact mode so playback & subtitles never interrupt) -->
     <div class="stage" class:collapsed={!videoMode}>
       <video
@@ -367,6 +412,10 @@
                 }
               })
               .catch(() => (localPaused = true));
+          } else {
+            videoEl.pause();
+            audioEl?.pause();
+            localPaused = true;
           }
         }}
         ontimeupdate={() => {
@@ -432,7 +481,10 @@
         <button
           class="stage-hit"
           aria-label={effectivePaused ? "Воспроизвести" : "Пауза"}
-          onclick={togglePlay}
+          onpointerdown={onStagePointerDown}
+          onpointermove={onStagePointerMove}
+          onpointerup={onStagePointerUp}
+          onclick={onStageClick}
           ondblclick={doRestore}
         ></button>
 
@@ -578,6 +630,14 @@
     padding: 4px;
   }
 
+  section.video-mode {
+    padding: 0;
+    gap: 0;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #000000;
+  }
+
   section.top:not(.video-mode) {
     flex-direction: column-reverse;
   }
@@ -586,11 +646,9 @@
     position: relative;
     flex: 1;
     min-height: 0;
-    border-radius: 12px 12px 0 0;
+    border-radius: 12px;
     overflow: hidden;
     background: #000000;
-    border: 1px solid var(--line);
-    border-bottom: 0;
   }
 
   .stage.collapsed {
@@ -617,15 +675,19 @@
     inset: 32px 0 0;
     width: 100%;
     height: calc(100% - 32px);
-    background: transparent;
+    background: transparent !important;
     border-radius: 0;
     z-index: 2;
+    cursor: pointer;
   }
 
   .stage-hit:hover,
-  .stage-hit:active {
-    background: transparent;
-    transform: none;
+  .stage-hit:hover:not(:disabled),
+  .stage-hit:active,
+  .stage-hit:focus-visible {
+    background: transparent !important;
+    transform: none !important;
+    outline: none;
   }
 
   .drag-bar {
@@ -638,6 +700,15 @@
     gap: 4px;
     padding: 0 6px 0 10px;
     background: linear-gradient(rgba(0, 0, 0, 0.78), transparent);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms var(--ease-out);
+  }
+
+  section.video-mode.hovered .drag-bar,
+  section.video-mode:hover .drag-bar {
+    opacity: 1;
+    pointer-events: auto;
   }
 
   .drag-title {
@@ -713,6 +784,46 @@
     height: 10px;
     border-radius: 50%;
     background: var(--mint);
+  }
+
+  section.video-mode .mini-scrub {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 52px;
+    margin: 0;
+    z-index: 6;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms var(--ease-out);
+  }
+
+  section.video-mode .strip {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 52px;
+    border-radius: 0;
+    border: 0;
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.92));
+    z-index: 5;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 150ms var(--ease-out);
+  }
+
+  section.video-mode.hovered .mini-scrub,
+  section.video-mode:hover .mini-scrub,
+  section.video-mode.hovered .strip,
+  section.video-mode:hover .strip {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  section.video-mode.hovered .video-sub:not(.upper),
+  section.video-mode:hover .video-sub:not(.upper) {
+    bottom: 62px;
   }
 
   .strip {

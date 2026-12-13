@@ -81,6 +81,52 @@
   });
   let foundBrowsers = $state<string[]>([]);
   let busy = $state(false);
+  let appChecking = $state(false);
+  let appInstalling = $state(false);
+  let appUpdate = $state<{
+    current: string;
+    latest: string;
+    has_update: boolean;
+    url: string;
+    notes: string;
+    asset_url: string;
+    asset_name: string;
+  } | null>(null);
+
+  async function checkAppUpdate() {
+    appChecking = true;
+    try {
+      const info = await invoke<NonNullable<typeof appUpdate>>("check_app_update");
+      appUpdate = info;
+      if (info.has_update) {
+        notify(`Доступно обновление Linky v${info.latest}`);
+      } else {
+        notify(`Установлена последняя версия Linky (${info.current})`);
+      }
+    } catch (e) {
+      notify(String(e) || "Не удалось проверить обновления на GitHub", true);
+    } finally {
+      appChecking = false;
+    }
+  }
+
+  async function installAppUpdate() {
+    if (!appUpdate?.asset_url) {
+      if (appUpdate?.url) void invoke("open_url", { url: appUpdate.url });
+      return;
+    }
+    appInstalling = true;
+    notify("Скачиваем обновление с GitHub…");
+    try {
+      await invoke("install_app_update", {
+        assetUrl: appUpdate.asset_url,
+        assetName: appUpdate.asset_name || "Linky-Setup.exe",
+      });
+    } catch (e) {
+      notify(String(e) || "Не удалось установить обновление", true);
+      appInstalling = false;
+    }
+  }
   let importingPlatform = $state<string | null>(null);
   let confirmDialog: HTMLDialogElement;
   let licensesDialog: HTMLDialogElement;
@@ -1645,14 +1691,42 @@
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-label">Linky Desktop</span>
-              <span class="setting-desc"
-                >Версия {versions.app} · Windows x64 · Tauri 2</span
-              >
+              <span class="setting-desc">
+                Версия {versions.app} · Windows x64 · GitHub Releases
+                {#if appUpdate?.has_update}
+                  · Доступна <strong style="color: var(--mint)">v{appUpdate.latest}</strong>
+                {/if}
+              </span>
             </div>
-            <button onclick={() => openModal(licensesDialog)}>
-              <FileCode2 size={15} />
-              Лицензии
-            </button>
+            <div class="row">
+              {#if appUpdate?.has_update}
+                <button
+                  class="primary"
+                  class:loading={appInstalling}
+                  disabled={appInstalling}
+                  onclick={installAppUpdate}
+                >
+                  <span class="btn-label">
+                    <Download size={15} />
+                    Обновить до v{appUpdate.latest}
+                  </span>
+                </button>
+              {/if}
+              <button
+                class:loading={appChecking}
+                disabled={appChecking || appInstalling}
+                onclick={checkAppUpdate}
+              >
+                <span class="btn-label">
+                  <RefreshCw size={15} />
+                  Проверить обновления
+                </span>
+              </button>
+              <button onclick={() => openModal(licensesDialog)}>
+                <FileCode2 size={15} />
+                Лицензии
+              </button>
+            </div>
           </div>
         {:else if n === 6}
           <!-- 7. Горячие клавиши -->
