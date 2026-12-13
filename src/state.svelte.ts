@@ -91,7 +91,8 @@ export const defaults = {
   normalize: false,
   skip: 10,
   subs: false,
-  autoSubs: true,
+  autoSubs: false,
+  autoSubsOptIn: true,
   sttModel: "turbo",
   sttTurboMigrated: true,
   subPosition: "Снизу",
@@ -383,6 +384,11 @@ export async function init() {
         db.prefs.sttModel = "turbo";
       }
       db.prefs.sttTurboMigrated = true;
+    }
+    // Older versions persisted true even if the user never enabled Whisper.
+    if (!prefs?.autoSubsOptIn) {
+      db.prefs.autoSubs = false;
+      db.prefs.autoSubsOptIn = true;
     }
     if (!db.prefs.keepVolume) db.prefs.volume = defaults.volume;
     if (db.prefs.restore && tabs?.length) {

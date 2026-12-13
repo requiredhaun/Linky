@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder};
+use tauri::{window::WindowBuilder, AppHandle, Emitter, Manager, PhysicalPosition, Window};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Default)]
@@ -46,9 +46,36 @@ pub fn restore(app: &AppHandle) {
         let _ = main.show();
         let _ = main.set_focus();
     }
-    if let Some(panel) = app.get_window("mini") {
-        let _ = panel.hide();
+}
+
+// Move the existing WebView2 controller. The media element, MSE buffer,
+// audio graph and any in-flight requests stay alive across window changes.
+fn move_player(app: &AppHandle, target: &Window) -> anyhow::Result<()> {
+    // Reparent takes Wry's window-id lock. Take it on the event loop so
+    // pending resize/focus callbacks cannot contend with an IPC worker.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let destination = target.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(attach_view(&destination));
+    })?;
+    rx.recv()?
+}
+
+fn attach_view(target: &Window) -> anyhow::Result<()> {
+    let app = target.app_handle();
+    let view = app
+        .get_webview("main")
+        .ok_or_else(|| anyhow::anyhow!("Плеер закрыт"))?;
+    if view.window().label() != target.label() {
+        view.reparent(target)?;
     }
+    view.set_size(target.inner_size()?)?;
+    for (name, child) in app.webviews() {
+        if name.starts_with("player-") && child.window().label() != target.label() {
+            child.reparent(target)?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -60,102 +87,101 @@ pub async fn mini_window(
 ) -> Result<(), String> {
     static GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = GUARD.lock().await;
-    if action == "restore" {
-        restore(&app);
-        return Ok(());
-    }
-    if action == "hide" {
-        if let Some(panel) = app.get_window("mini") {
-            let _ = panel.hide();
-        }
-        return Ok(());
-    }
+    static LAST_CORNER: Mutex<String> = Mutex::new(String::new());
     let main = app.get_window("main").ok_or("Окно закрыто")?;
-    let expanded = video_mode.unwrap_or(true);
-    let result: anyhow::Result<()> = async {
-        let monitor = main
-            .current_monitor()?
-            .or(main.primary_monitor()?)
-            .ok_or_else(|| anyhow::anyhow!("Нет монитора"))?;
-        let (base_w, base_h) = if expanded { (416., 234.) } else { (404., 116.) };
-        let panel = match app.get_webview_window("mini") {
+    let result: anyhow::Result<()> = (|| {
+        if action == "restore" || action == "hide" {
+            if action == "restore" {
+                restore(&app);
+            }
+            move_player(&app, &main)?;
+            if let Some(panel) = app.get_window("mini") {
+                panel.hide()?;
+            }
+            return Ok(());
+        }
+        let expanded = video_mode.unwrap_or(true);
+        let panel = match app.get_window("mini") {
             Some(panel) => panel,
-            None => WebviewWindowBuilder::new(&app, "mini", WebviewUrl::App("index.html".into()))
+            None => WindowBuilder::new(&app, "mini")
                 .title("Linky · Мини-плеер")
-                .inner_size(base_w, base_h)
+                .inner_size(416., 234.)
+                .min_inner_size(320., 180.)
                 .visible(false)
                 .focused(false)
                 .decorations(false)
-                .resizable(false)
-                .transparent(true)
+                .resizable(true)
                 .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .build()?,
         };
+        let resize = action == "resize";
+        let keep_position = resize || *LAST_CORNER.lock().unwrap() == corner;
+        let monitor = if keep_position { &panel } else { &main }
+            .current_monitor()?
+            .or(main.primary_monitor()?)
+            .ok_or_else(|| anyhow::anyhow!("Нет монитора"))?;
         let area = monitor.work_area();
         let scale = monitor.scale_factor();
         let margin = (18. * scale).round() as i32;
-        let width = (base_w * scale).round() as i32;
-        let height = (base_h * scale).round() as i32;
-        let x = area.position.x
-            + if corner.starts_with("Справа") {
-                area.size.width as i32 - width - margin
-            } else {
-                margin
-            };
-        let y = area.position.y
-            + if corner.ends_with("сверху") {
-                margin
-            } else {
-                area.size.height as i32 - height - margin
-            };
-        panel.set_size(tauri::PhysicalSize::new(width as u32, height as u32))?;
-        if action != "resize" {
-            panel.set_position(PhysicalPosition::new(x, y))?;
+        let old_pos = panel.outer_position()?;
+        let old_size = panel.inner_size()?;
+        let width = old_size
+            .width
+            .max((320. * scale) as u32)
+            .min(area.size.width);
+        let height = if !expanded {
+            (116. * scale).round() as u32
+        } else if resize || old_size.height < (180. * scale) as u32 {
+            width * 9 / 16
+        } else {
+            old_size.height
+        }
+        .min(area.size.height);
+        let left = area.position.x;
+        let top = area.position.y;
+        let right = left + (area.size.width - width) as i32;
+        let bottom = top + (area.size.height - height) as i32;
+        let x = if keep_position {
+            old_pos.x
+        } else if corner.starts_with("Справа") {
+            right - margin
+        } else {
+            left + margin
+        };
+        let y = if keep_position {
+            old_pos.y
+        } else if corner.ends_with("сверху") {
+            top + margin
+        } else {
+            bottom - margin
+        };
+        panel.set_min_size(Some(tauri::LogicalSize::new(
+            320.,
+            if expanded { 180. } else { 72. },
+        )))?;
+        panel.set_size(tauri::PhysicalSize::new(width, height))?;
+        panel.set_position(PhysicalPosition::new(
+            x.clamp(left, right),
+            y.clamp(top, bottom),
+        ))?;
+        if !resize {
+            move_player(&app, &panel)?;
+            panel.show()?;
+            *LAST_CORNER.lock().unwrap() = corner;
             if !main.is_minimized()? {
                 main.minimize()?;
             }
-            panel.show()?;
-        } else {
-            panel.set_position(PhysicalPosition::new(x, y))?;
         }
         Ok(())
+    })();
+    if result.is_err() && action == "show" {
+        restore(&app);
+        let _ = move_player(&app, &main);
+        if let Some(panel) = app.get_window("mini") {
+            let _ = panel.hide();
+        }
     }
-    .await;
     result.map_err(|e| e.to_string())
-}
-
-pub fn clamp_mini(window: &tauri::Window) {
-    let Ok(pos) = window.outer_position() else {
-        return;
-    };
-    let Ok(size) = window.outer_size() else {
-        return;
-    };
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
-    let Some(monitor) = monitor else {
-        return;
-    };
-    let area = monitor.work_area();
-    let min_x = area.position.x;
-    let min_y = area.position.y;
-    let max_x = area.position.x + (area.size.width as i32 - size.width as i32).max(0);
-    let max_y = area.position.y + (area.size.height as i32 - size.height as i32).max(0);
-    let clamped_x = pos.x.clamp(min_x, max_x);
-    let clamped_y = pos.y.clamp(min_y, max_y);
-    if clamped_x != pos.x || clamped_y != pos.y {
-        let _ = window.set_position(PhysicalPosition::new(clamped_x, clamped_y));
-    }
-}
-
-#[tauri::command]
-pub fn mini_emit(app: AppHandle, target: String, event: String, payload: serde_json::Value) {
-    if matches!(target.as_str(), "main" | "mini") {
-        let _ = app.emit_to(&target, &event, payload);
-    }
 }

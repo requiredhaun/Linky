@@ -434,8 +434,12 @@ fn main() {
                         api.prevent_close();
                         let _ = window.emit_to("main", "mini-control", "dismiss");
                     }
-                    tauri::WindowEvent::Moved(_) => {
-                        desktop::clamp_mini(window);
+                    tauri::WindowEvent::Resized(size) => {
+                        if let Some(view) = window.get_webview("main") {
+                            if view.window().label() == "mini" {
+                                let _ = view.set_size(*size);
+                            }
+                        }
                     }
                     _ => (),
                 }
@@ -451,7 +455,6 @@ fn main() {
             store::pick_ffmpeg,
             desktop::mini_hotkey,
             desktop::mini_window,
-            desktop::mini_emit,
             desktop::take_links,
             search,
             vk::vk_open,

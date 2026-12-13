@@ -1,14 +1,8 @@
 <script lang="ts">
   import { listen } from "@tauri-apps/api/event";
   import { invoke } from "@tauri-apps/api/core";
+  import { p2p, joinRoom, disconnectP2P } from "./p2p.svelte";
   import { videoLink } from "./links";
-  import {
-    channelName,
-    type PanelState,
-    type Control,
-    type MiniStream,
-  } from "./mini";
-  import type { Cue } from "./subtitles";
   import { onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
@@ -35,6 +29,7 @@
     Play,
     KeyRound,
     Tv,
+    Users,
   } from "@lucide/svelte";
   import { flip } from "svelte/animate";
   import { fade } from "svelte/transition";
@@ -140,32 +135,8 @@
   let lastOpener: HTMLElement | null = null;
   let player = $state<{
     shortcut: (n: number) => void;
-    getMiniSnapshot?: () => {
-      stream?: MiniStream;
-      time: number;
-      duration: number;
-      paused: boolean;
-      volume: number;
-      rate: number;
-      cues: Cue[];
-    };
-    applyMiniSync?: (
-      time: number,
-      paused: boolean,
-      restorePlay?: boolean,
-    ) => void;
-    kickAutoSubs?: () => void;
+    leaveAndPause: () => void;
   }>();
-  let miniSnap = $state<{
-    stream?: MiniStream;
-    time: number;
-    duration: number;
-    paused: boolean;
-    volume: number;
-    rate: number;
-    cues: Cue[];
-  } | null>(null);
-  let lastMiniSync = { time: 0, paused: true, valid: false };
   let miniDismissed = false;
 
   let input = $state(""),
@@ -616,7 +587,23 @@
     notify("Добавлено в «" + l.title + "»");
   }
 
+  const joinTitle = "Войти по коду";
+  $effect(() => {
+    const shared = p2p.shared;
+    if (popup !== joinTitle || !shared || !dialog?.open) return;
+    untrack(() => {
+      popup = "";
+      name = "";
+      dialog.close();
+      go({ kind: "Видео", video: $state.snapshot(shared.video), start: shared.time });
+    });
+  });
+
   function confirm() {
+    if (popup === joinTitle) {
+      if (p2p.status === "idle") void joinRoom(name);
+      return;
+    }
     if (popup === "Удалить плейлист") {
       db.lists = db.lists.filter((l) => l.id !== list?.id);
       go({ kind: "Библиотека" });
@@ -644,6 +631,13 @@
       e.defaultPrevented
     )
       return;
+    if (compact && ["Escape", "Space", "ArrowRight", "ArrowLeft"].includes(e.code)) {
+      if (e.target instanceof HTMLInputElement && e.code.startsWith("Arrow")) return;
+      e.preventDefault();
+      if (e.code === "Escape") void panel("dismiss");
+      else player?.shortcut(e.code === "Space" ? 6 : e.code === "ArrowRight" ? 10 : 9);
+      return;
+    }
     if (e.key === "Escape") {
       pinMenu = "";
       suggest = false;
@@ -666,6 +660,7 @@
     const i = pref.keys.indexOf(combo(e));
     if (i < 0) return;
     e.preventDefault();
+    if (compact && (i < 6 || i === 7)) { void panel("restore"); return; }
     if (i === 0) go({ kind: "Главная" }, true);
     else if (i === 1) close(db.active);
     else if (i === 2 || i === 3) {
@@ -706,7 +701,6 @@
     }
   });
 
-  const channel = new BroadcastChannel(channelName);
   let compact = $state(false),
     hotkeyAvailable = $state(true);
   let transitioning = false;
@@ -728,43 +722,6 @@
     page.video ? queue.findIndex((v) => key(v) === key(page.video!)) : -1,
   );
 
-  const model = $derived.by((): PanelState | undefined => {
-    if (!page.video) return;
-    return {
-      video: page.video,
-      liked: db.likes.some((v) => key(v) === key(page.video!)),
-      paused: miniSnap ? miniSnap.paused : ui.playerPaused,
-      previous: at > 0,
-      next: at >= 0 && at < queue.length - 1,
-      subtitle: ui.cue,
-      cues: miniSnap?.cues ?? [],
-      top: pref.miniSubPosition === "Сверху",
-      subtitles: pref.miniSubs,
-      error: ui.playerError,
-      corner: pref.miniCorner,
-      time: miniSnap?.time ?? 0,
-      duration: miniSnap?.duration ?? page.video.duration ?? 0,
-      volume: miniSnap?.volume ?? pref.volume,
-      rate: miniSnap?.rate ?? pref.speed,
-      stream: miniSnap?.stream,
-    };
-  });
-
-  function publish() {
-    if (!model) return;
-    const snap = $state.snapshot(model);
-    channel.postMessage(snap);
-    void invoke("mini_emit", {
-      target: "mini",
-      event: "mini-state",
-      payload: snap,
-    }).catch(() => {});
-  }
-
-  $effect(() => {
-    if (compact) publish();
-  });
-
   const hasVideo = $derived(!!page.video);
   $effect(() => {
     const active = hasVideo;
@@ -775,139 +732,36 @@
   });
 
   async function panel(action: "show" | "restore" | "hide" | "dismiss") {
-    if (transitioning || (action === "show" && !page.video)) return;
+    const opening = action === "show";
+    if (transitioning || opening === compact || (opening && !page.video)) return;
     transitioning = true;
     try {
-      if (action === "show") {
-        miniDismissed = false;
-        if (document.fullscreenElement) await document.exitFullscreen();
-        miniSnap = player?.getMiniSnapshot?.() ?? null;
-        lastMiniSync = {
-          time: miniSnap?.time ?? 0,
-          paused: miniSnap?.paused ?? ui.playerPaused,
-          valid: true,
-        };
-        await invoke("mini_window", {
-          action: "show",
-          corner: pref.miniCorner,
-          videoMode: true,
-        });
-        compact = true;
-        publish();
-        if (pref.miniSubs && pref.autoSubs) {
-          player?.kickAutoSubs?.();
-        }
-      } else if (action === "dismiss") {
-        miniDismissed = true;
-        const finalTime = lastMiniSync.valid
-          ? lastMiniSync.time
-          : (miniSnap?.time ?? 0);
-        await invoke("mini_emit", {
-          target: "mini",
-          event: "mini-stop",
-          payload: null,
-        }).catch(() => {});
-        await invoke("mini_window", {
-          action: "hide",
-          corner: pref.miniCorner,
-        });
-        compact = false;
-        ui.playerPaused = true;
-        player?.applyMiniSync?.(finalTime, true, true);
-        miniSnap = null;
-      } else {
-        miniDismissed = false;
-        const finalTime = lastMiniSync.valid
-          ? lastMiniSync.time
-          : (miniSnap?.time ?? 0);
-        const finalPaused = lastMiniSync.valid
-          ? lastMiniSync.paused
-          : (miniSnap?.paused ?? ui.playerPaused);
-        await invoke("mini_emit", {
-          target: "mini",
-          event: "mini-stop",
-          payload: null,
-        }).catch(() => {});
-        await invoke("mini_window", {
-          action,
-          corner: pref.miniCorner,
-        });
-        compact = false;
-        ui.playerPaused = finalPaused;
-        player?.applyMiniSync?.(finalTime, finalPaused, true);
-        miniSnap = null;
-      }
-    } catch {
+      if (opening && document.fullscreenElement) await document.exitFullscreen();
+      miniDismissed = action === "dismiss";
+      if (miniDismissed) player?.leaveAndPause();
+      compact = opening;
+      await tick();
+      await invoke("mini_window", {
+        action: miniDismissed ? "hide" : action,
+        corner: pref.miniCorner,
+      });
+    } catch (e) {
+      compact = !opening;
+      console.error(e);
       notify("Не удалось переключить мини-плеер", true);
     } finally {
       transitioning = false;
     }
   }
 
-  function control({ data }: { data: Control }) {
-    if (data === "ready") {
-      if (compact) publish();
-      return;
-    }
-    if (typeof data === "object" && data.type === "sync") {
-      lastMiniSync = { time: data.time, paused: data.paused, valid: true };
-      if (miniSnap) {
-        miniSnap.time = data.time;
-        miniSnap.paused = data.paused;
-      }
-      ui.playerPaused = data.paused;
-      player?.applyMiniSync?.(data.time, data.paused, false);
-      return;
-    }
-    if (data === "restore") {
-      void panel("restore");
-      return;
-    }
-    if (data === "dismiss") {
-      void panel("dismiss");
-      return;
-    }
-    if (!page.video) return;
-    if (data === "like") like(page.video);
-    if (data === "captions") {
-      pref.miniSubs = !pref.miniSubs;
-      if (pref.miniSubs && pref.autoSubs) {
-        player?.kickAutoSubs?.();
-      }
-    }
-    if (data === "toggle") {
-      if (ui.playerError) void panel("restore");
-      else player?.shortcut(6);
-    }
-    if (data === "next" || data === "previous") {
-      const v = queue[at + (data === "next" ? 1 : -1)];
-      if (v) {
-        miniSnap = null;
-        go({ kind: "Видео", video: v, list: page.list });
-        if (compact) {
-          // Give Player a moment to resolve next stream and hand it off to mini-player
-          const waitNext = window.setInterval(() => {
-            if (!compact) {
-              clearInterval(waitNext);
-              return;
-            }
-            const snap = player?.getMiniSnapshot?.();
-            if (snap?.stream) {
-              clearInterval(waitNext);
-              miniSnap = snap;
-              publish();
-            }
-          }, 350);
-          window.setTimeout(() => clearInterval(waitNext), 9000);
-        }
-      }
-    }
+  function playNeighbor(delta: number) {
+    const video = queue[at + delta];
+    if (video) go({ kind: "Видео", video, list: page.list });
   }
 
   onMount(() => {
     const onMotionChange = () => (osReduced = motionMedia.matches);
     motionMedia.addEventListener("change", onMotionChange);
-    channel.onmessage = control;
     const handlers = [
       listen("incoming", () => {
         if (ui.ready) void incoming();
@@ -923,9 +777,7 @@
           void panel("show");
         }
       }),
-      listen<Control>("mini-control", ({ payload }) =>
-        control({ data: payload }),
-      ),
+      listen("mini-control", () => void panel("dismiss")),
       listen<boolean>("mini-resize", ({ payload: minimized }) => {
         if (minimized && pref.miniAuto && !compact && !miniDismissed && hasVideo)
           void panel("show");
@@ -949,7 +801,6 @@
       clearTimeout(tipTimer);
       void unlisten.then((f) => f());
       handlers.forEach((p) => p.then((f) => f()));
-      channel.close();
     };
   });
 </script>
@@ -1147,10 +998,11 @@
 
 <div
   class="shell"
+  class:compact
   class:dense={pref.dense}
   class:eco={pref.eco}
   class:reduced-motion={reducedMotion}
-  style:zoom={pref.zoom / 100}
+  style:zoom={compact ? 1 : pref.zoom / 100}
 >
   <aside aria-label="Основная навигация">
     <button
@@ -1430,6 +1282,15 @@
                   >
                 {/each}
                 <button
+                  class="join-room"
+                  onclick={() => {
+                    p2p.error = "";
+                    modal(joinTitle);
+                  }}
+                >
+                  <Users size={15} /> Войти по коду
+                </button>
+                <button
                   class="account-chip"
                   onclick={() => openSettingsSection(2)}
                 >
@@ -1635,32 +1496,10 @@
                 offset={page.start}
                 minimize={() => panel("show")}
                 miniActive={compact}
-                onCuesUpdate={(cues) => {
-                  if (miniSnap) miniSnap.cues = cues;
-                  if (compact) {
-                    void invoke("mini_emit", {
-                      target: "mini",
-                      event: "mini-cues",
-                      payload: cues,
-                    }).catch(() => {});
-                  }
-                }}
-                onUserPause={(isPaused) => {
-                  if (compact) {
-                    if (miniSnap) miniSnap.paused = isPaused;
-                    lastMiniSync = {
-                      ...lastMiniSync,
-                      paused: isPaused,
-                      valid: true,
-                    };
-                    ui.playerPaused = isPaused;
-                    void invoke("mini_emit", {
-                      target: "mini",
-                      event: "mini-command",
-                      payload: isPaused ? "pause" : "play",
-                    }).catch(() => {});
-                  }
-                }}
+                restore={() => panel("restore")}
+                dismiss={() => panel("dismiss")}
+                previousMini={at > 0 ? () => playNeighbor(-1) : undefined}
+                nextMini={at >= 0 && at < queue.length - 1 ? () => playNeighbor(1) : undefined}
                 openAccounts={() => openSettingsSection(2)}
                 openChannel={(video, tab) => openChannel(video, tab)}
                 onRemoteVideo={(video, start) =>
@@ -1699,6 +1538,10 @@
     if (e.target === dialog) dialog.close();
   }}
   onclose={() => {
+    if (popup === joinTitle) {
+      name = "";
+      disconnectP2P();
+    }
     popup = "";
     building = false;
     mixJob++;
@@ -1721,7 +1564,17 @@
         onclick={() => dialog.close()}><X /></button
       >
     </div>
-    {#if popup === "Создать микс"}
+    {#if popup === joinTitle}
+      <p>Введите код комнаты друга. Видео откроется без звука.</p>
+      <input class="room-key" aria-label="Код комнаты" placeholder="ABCDE-23456"
+        bind:value={name} maxlength="24" autocomplete="off" spellcheck="false"
+        disabled={p2p.status !== "idle"} required />
+      {#if p2p.error}<p role="alert">{p2p.error}</p>{/if}
+      <button class="primary" type="submit" disabled={!name.trim() || p2p.status !== "idle"}>
+        <Users size={16}/> {p2p.status === "idle" ? "Подключиться" : "Подключаемся…"}
+      </button>
+      <small class="room-note">Для соединения используется PeerJS Cloud. Микрофон и экран не передаются.</small>
+    {:else if popup === "Создать микс"}
       {#if building}
         <p role="status">Подбираем видео…</p>
       {:else}

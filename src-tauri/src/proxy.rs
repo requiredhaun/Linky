@@ -8,16 +8,24 @@ use axum::{
 };
 use reqwest::{Client, Url};
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::Duration,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct Entry {
     url: String,
+    backup: Option<String>,
     referer: Option<String>,
+}
+
+struct Playlist {
+    source: String,
+    base: Url,
+    body: Arc<str>,
+    fetched: Instant,
 }
 
 #[derive(Clone)]
@@ -25,6 +33,7 @@ pub struct Proxy {
     client: Client,
     base: String,
     urls: Arc<Mutex<HashMap<String, Entry>>>,
+    playlists: Arc<Mutex<VecDeque<Playlist>>>,
 }
 
 fn is_ad_line(line: &str) -> bool {
@@ -47,12 +56,14 @@ impl Proxy {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let proxy = Self {
             client: Client::builder()
-                .connect_timeout(Duration::from_secs(10))
+                .tcp_keepalive(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(6))
                 .read_timeout(Duration::from_secs(25))
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
                 .build()?,
             base: format!("http://{}", socket.local_addr()?),
             urls: Default::default(),
+            playlists: Default::default(),
         };
         let router = Router::new()
             .route("/{key}", get(fetch))
@@ -72,19 +83,55 @@ impl Proxy {
     }
 
     pub fn register_with_referer(&self, url: &str, referer: Option<String>) -> String {
+        self.add(url, referer, None)
+    }
+
+    fn add(&self, url: &str, referer: Option<String>, backup: Option<String>) -> String {
         let key = Uuid::new_v4().simple().to_string();
         self.urls.lock().unwrap().insert(
             key.clone(),
             Entry {
                 url: url.to_owned(),
+                backup,
                 referer,
             },
         );
         format!("{}/{}", self.base, key)
     }
 
+    // Cache the original text, then issue fresh localhost keys on each load.
+    // Never serve stale live media playlists or persist signed URLs on disk.
+    fn remember(&self, source: &str, base: &Url, body: &str) {
+        if body.len() > 2_000_000
+            || !(body.contains("#EXT-X-ENDLIST") || body.contains("#EXT-X-STREAM-INF"))
+        {
+            return;
+        }
+        let mut cache = self.playlists.lock().unwrap();
+        cache.retain(|p| p.source != source);
+        while cache.len() >= 8 {
+            cache.pop_front();
+        }
+        cache.push_back(Playlist {
+            source: source.into(),
+            base: base.clone(),
+            body: body.into(),
+            fetched: Instant::now(),
+        });
+    }
+
+    fn cached(&self, source: &str) -> Option<(Url, Arc<str>)> {
+        let mut cache = self.playlists.lock().unwrap();
+        cache.retain(|p| p.fetched.elapsed() < Duration::from_secs(90));
+        cache
+            .iter()
+            .find(|p| p.source == source)
+            .map(|p| (p.base.clone(), p.body.clone()))
+    }
+
     fn playlist(&self, base: &Url, body: &str, referer: &Option<String>) -> String {
-        let uri = regex::Regex::new(r#"URI="([^"]+)""#).unwrap();
+        static URI: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r#"URI="([^"]+)""#).unwrap());
         let link = |s: &str| {
             base.join(s)
                 .ok()
@@ -92,20 +139,8 @@ impl Proxy {
                 .map(|u| self.register_with_referer(u.as_str(), referer.clone()))
                 .unwrap_or_default()
         };
-        let mut output = String::new();
-        let mut lines: Vec<&str> = body.lines().collect();
-
-        // Put Rutube's direct mirror before its CDN for each matching bitrate.
-        if body.contains("#EXT-X-STREAM-INF") {
-            for i in 3..lines.len() {
-                if lines[i - 1].starts_with("#EXT-X-STREAM-INF")
-                    && lines[i - 1] == lines[i - 3]
-                    && lines[i].contains(".rutube.ru/")
-                {
-                    lines.swap(i, i - 2);
-                }
-            }
-        }
+        let mut output = String::with_capacity(body.len());
+        let lines: Vec<&str> = body.lines().collect();
 
         // Strip injected ad segments and SCTE35/cue-out blocks from media playlists.
         let mut in_ad_block = false;
@@ -113,6 +148,21 @@ impl Proxy {
         let mut i = 0;
         while i < lines.len() {
             let line = lines[i];
+            // Expose one level per bitrate. A duplicate CDN entry can make
+            // hls.js switch mirrors mid-playback even on a healthy connection.
+            if !in_ad_block
+                && line.starts_with("#EXT-X-STREAM-INF")
+                && lines.get(i + 2) == Some(&line)
+            {
+                if let Some((direct, cdn)) = rutube_pair(&lines[i..]) {
+                    output.push_str(line);
+                    output.push('\n');
+                    output.push_str(&self.add(direct, referer.clone(), Some(cdn.into())));
+                    output.push('\n');
+                    i += 4;
+                    continue;
+                }
+            }
             if line.starts_with("#EXT-X-CUE-OUT")
                 || (line.starts_with("#EXT-X-DATERANGE") && line.contains("SCTE35-OUT"))
             {
@@ -145,8 +195,10 @@ impl Proxy {
                 i += 1;
                 continue;
             }
-            if line.starts_with('#') {
-                output.push_str(&uri.replace_all(line, |m: &regex::Captures| {
+            if line.starts_with('#') && !line.contains("URI=") {
+                output.push_str(line);
+            } else if line.starts_with('#') {
+                output.push_str(&URI.replace_all(line, |m: &regex::Captures| {
                     format!("URI=\"{}\"", link(&m[1]))
                 }));
             } else if !line.is_empty() {
@@ -160,6 +212,24 @@ impl Proxy {
             i += 1;
         }
         output
+    }
+}
+
+fn rutube_pair<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    let a = *lines.get(1)?;
+    let b = *lines.get(3)?;
+    let first = Url::parse(a).ok()?;
+    let second = Url::parse(b).ok()?;
+    if first.scheme() != "https" || second.scheme() != "https" {
+        return None;
+    }
+    let (ha, hb) = (first.host_str()?, second.host_str()?);
+    if ha.ends_with(".rutube.ru") && hb.ends_with(".rtbcdn.ru") {
+        Some((a, b))
+    } else if hb.ends_with(".rutube.ru") && ha.ends_with(".rtbcdn.ru") {
+        Some((b, a))
+    } else {
+        None
     }
 }
 
@@ -187,6 +257,19 @@ async fn relay(p: &Proxy, key: String, headers: HeaderMap) -> anyhow::Result<Res
         .get(&key)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Поток закрыт"))?;
+    let reusable = entry.referer.is_none()
+        && !headers.contains_key(header::RANGE)
+        && Url::parse(&entry.url).ok().is_some_and(|url| {
+            url.host_str()
+                .is_some_and(|h| h.ends_with(".rutube.ru") || h.ends_with(".rtbcdn.ru"))
+        });
+    if reusable {
+        if let Some((base, text)) = p.cached(&entry.url) {
+            return Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .body(Body::from(p.playlist(&base, &text, &entry.referer)))?);
+        }
+    }
     let mut request = p.client.get(&entry.url);
     if let Some(ref referer) = entry.referer {
         request = request.header(header::REFERER, referer);
@@ -194,7 +277,14 @@ async fn relay(p: &Proxy, key: String, headers: HeaderMap) -> anyhow::Result<Res
     if let Some(range) = headers.get(header::RANGE) {
         request = request.header(header::RANGE, range);
     }
-    let upstream = request.send().await?;
+    let upstream = if let Some(backup) = &entry.backup {
+        match tokio::time::timeout(Duration::from_secs(4), request.send()).await {
+            Ok(Ok(response)) if response.status().is_success() => response,
+            _ => p.client.get(backup).send().await?,
+        }
+    } else {
+        request.send().await?
+    };
     let mut res = Response::builder().status(upstream.status());
     let mime = upstream
         .headers()
@@ -203,7 +293,11 @@ async fn relay(p: &Proxy, key: String, headers: HeaderMap) -> anyhow::Result<Res
         .unwrap_or_default();
     if mime.to_lowercase().contains("mpegurl") || upstream.url().path().ends_with(".m3u8") {
         let base = upstream.url().clone();
+        let ok = upstream.status().is_success();
         let text = upstream.text().await?;
+        if reusable && ok {
+            p.remember(&entry.url, &base, &text);
+        }
         return Ok(res
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
             .body(Body::from(p.playlist(&base, &text, &entry.referer)))?);
@@ -219,4 +313,57 @@ async fn relay(p: &Proxy, key: String, headers: HeaderMap) -> anyhow::Result<Res
         }
     }
     Ok(res.body(Body::from_stream(upstream.bytes_stream()))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cached_vod_survives_key_reset_but_live_is_never_cached() {
+        let proxy = Proxy::start().await.unwrap();
+        let base = Url::parse("https://river-1.rutube.ru/video.m3u8").unwrap();
+        let live = "#EXTM3U\n#EXTINF:4,\nchunk.ts\n";
+        proxy.remember(base.as_str(), &base, live);
+        assert!(proxy.cached(base.as_str()).is_none());
+        let vod = format!("{live}#EXT-X-ENDLIST\n");
+        proxy.remember(base.as_str(), &base, &vod);
+        let old = proxy.playlist(&base, &vod, &None);
+        proxy.reset();
+        let (url, body) = proxy.cached(base.as_str()).unwrap();
+        assert_ne!(old, proxy.playlist(&url, &body, &None));
+    }
+
+    #[tokio::test]
+    async fn alternate_hosts_share_a_level_but_keep_their_own_urls() {
+        let proxy = Proxy::start().await.unwrap();
+        let base = Url::parse("https://rutube.ru/master.m3u8").unwrap();
+        let tag = "#EXT-X-STREAM-INF:BANDWIDTH=200000";
+        let a = "https://a.rtbcdn.ru/video.m3u8?sign=1";
+        let b = "https://b.rutube.ru/video.m3u8?sign=2";
+        for (first, second) in [(a, b), (b, a)] {
+            let input = format!("#EXTM3U\n{tag}\n{first}\n{tag}\n{second}\n");
+            let body = proxy.playlist(&base, &input, &None);
+            assert_eq!(body.matches(tag).count(), 1);
+            let id = body.lines().last().unwrap().rsplit('/').next().unwrap();
+            let entry = &proxy.urls.lock().unwrap()[id];
+            assert_eq!(entry.url, b);
+            assert_eq!(entry.backup.as_deref(), Some(a));
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_levels_and_relative_segments_are_preserved() {
+        let proxy = Proxy::start().await.unwrap();
+        let base = Url::parse("https://example.org/hls/index.m3u8").unwrap();
+        let tag = "#EXT-X-STREAM-INF:BANDWIDTH=300000";
+        let body = proxy.playlist(&base, &format!("{tag}\na.m3u8\n{tag}\nb.m3u8\n"), &None);
+        assert_eq!(body.matches(tag).count(), 2);
+        let body = proxy.playlist(&base, "#EXTM3U\n#EXTINF:4,\nchunk.ts\n", &None);
+        let id = body.lines().last().unwrap().rsplit('/').next().unwrap();
+        assert_eq!(
+            proxy.urls.lock().unwrap()[id].url,
+            "https://example.org/hls/chunk.ts"
+        );
+    }
 }

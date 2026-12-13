@@ -1302,3 +1302,27 @@ dialog .primary {
 .reduced-motion .album:hover .cover {
   transform: none !important;
 }
+
+/* The same media element fills the floating window. */
+.shell.compact { display: block; container-type: normal; }
+.shell.compact > :not(main), .compact .ambient-layer { display: none; }
+.shell.compact main { height: 100%; overflow: hidden; border-radius: 0; }
+.shell.compact .page { padding: 0; animation: none; }
+
+.platforms button.join-room {
+  color: var(--mint);
+  position: relative;
+  z-index: 2;
+}
+dialog .room-key {
+  font: 650 18px "Cascadia Mono", Consolas, monospace;
+  text-transform: uppercase;
+  letter-spacing: .12em;
+  color: var(--mint);
+}
+dialog .room-note {
+  display:block;
+  margin-top:14px;
+  color:var(--dim);
+}
+dialog [role="alert"] { color:#ffb6b0; }

@@ -1,8 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { listen } from "@tauri-apps/api/event";
-  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { db, ui, like, notify, type Video } from "./state.svelte";
   import {
     Heart,
     Pause,
@@ -17,610 +15,345 @@
     VolumeX,
     X,
   } from "@lucide/svelte";
-  import { channelName, type PanelState, type Control } from "./mini";
-  import { cueAt, type Cue } from "./subtitles";
-  import { preview } from "./preview";
   import logo from "../Linky.png";
-  import type Hls from "hls.js";
 
-  const win = getCurrentWindow();
-  const channel = new BroadcastChannel(channelName);
-  let model = $state<PanelState>();
-  let videoMode = $state(true);
-  let hovered = $state(false);
-  let dragStart: { x: number; y: number } | null = null;
+  let {
+    v,
+    paused,
+    muted,
+    liked,
+    time,
+    duration,
+    error,
+    fallback,
+    toggle,
+    mute,
+    seek,
+    previous,
+    next,
+    restore,
+    dismiss,
+    videoMode = $bindable(true),
+  }: {
+    v: Video;
+    paused: boolean;
+    muted: boolean;
+    liked: boolean;
+    time: number;
+    duration: number;
+    error: string;
+    fallback: boolean;
+    toggle: () => void;
+    mute: () => void;
+    seek: (time: number) => void;
+    previous?: () => void;
+    next?: () => void;
+    restore: () => void;
+    dismiss: () => void;
+    videoMode: boolean;
+  } = $props();
+
+  const pref = $derived(db.prefs);
+  const top = $derived(pref.miniSubPosition === "Сверху");
+  const pct = $derived(
+    duration > 0 ? Math.min(100, (100 * time) / duration) : 0,
+  );
+  const edges = [
+    "North",
+    "South",
+    "West",
+    "East",
+    "NorthWest",
+    "NorthEast",
+    "SouthWest",
+    "SouthEast",
+  ];
+  let origin: [number, number] | undefined;
   let dragged = false;
-  let videoEl = $state<HTMLVideoElement | null>(null);
-  let audioEl = $state<HTMLAudioElement | null>(null);
-  let localPaused = $state(true);
-  let localMuted = $state(false);
-  let localTime = $state(0);
-  let localDuration = $state(0);
-  let liveCue = $state("");
-  let loadedKey = "";
-  let hls: Hls | undefined;
-  let splitAudio = false;
-  let lastSyncSent = 0;
-  let stopping = false;
-  let liveCues = $state<Cue[]>([]);
 
-  const hasDirectStream = $derived(
-    !!(model?.stream?.hls || model?.stream?.url),
-  );
-  const effectivePaused = $derived(
-    hasDirectStream ? localPaused : (model?.paused ?? true),
-  );
-  const displayCue = $derived(
-    hasDirectStream ? liveCue || model?.subtitle || "" : model?.subtitle || "",
-  );
-
-  function send(control: Control) {
-    channel.postMessage(control);
-    void invoke("mini_emit", {
-      target: "main",
-      event: "mini-control",
-      payload: control,
-    }).catch(() => {});
-  }
-
-  function syncBack(ended = false) {
-    if (!hasDirectStream || !videoEl) return;
-    send({
-      type: "sync",
-      time: videoEl.currentTime || localTime,
-      paused: videoEl.paused,
-      ended,
-    });
-  }
-
-  function stopMedia() {
-    stopping = true;
-    hls?.destroy();
-    hls = undefined;
-    if (videoEl) {
-      videoEl.pause();
-      videoEl.removeAttribute("src");
-      videoEl.load();
-    }
-    if (audioEl) {
-      audioEl.pause();
-      audioEl.removeAttribute("src");
-      audioEl.load();
-    }
-    loadedKey = "";
-    splitAudio = false;
-    queueMicrotask(() => {
-      stopping = false;
-    });
-  }
-
-  function doRestore() {
-    syncBack(false);
-    stopMedia();
-    send("restore");
-  }
-
-  function onStagePointerDown(e: PointerEvent) {
+  function dragStart(e: PointerEvent) {
     if (e.button !== 0) return;
-    dragStart = { x: e.clientX, y: e.clientY };
+    origin = [e.screenX, e.screenY];
     dragged = false;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
-
-  function onStagePointerMove(e: PointerEvent) {
-    if (!dragStart || dragged) return;
+  function dragMove(e: PointerEvent) {
     if (
-      Math.abs(e.clientX - dragStart.x) > 4 ||
-      Math.abs(e.clientY - dragStart.y) > 4
-    ) {
-      dragged = true;
-      dragStart = null;
-      void win.startDragging().catch(() => {});
-    }
-  }
-
-  function onStagePointerUp() {
-    dragStart = null;
-  }
-
-  function onStageClick() {
-    if (dragged) {
-      dragged = false;
+      !origin ||
+      !(e.buttons & 1) ||
+      Math.hypot(e.screenX - origin[0], e.screenY - origin[1]) < 4
+    )
       return;
-    }
-    togglePlay();
+    origin = undefined;
+    dragged = true;
+    (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    void invoke("plugin:window|start_dragging", { label: "mini" }).catch(() =>
+      notify("Не удалось переместить окно", true),
+    );
   }
-
-  function doDismiss() {
-    if (hasDirectStream && videoEl) {
-      send({
-        type: "sync",
-        time: videoEl.currentTime || localTime,
-        paused: true,
-        ended: false,
-      });
-    }
-    stopMedia();
-    send("dismiss");
+  function resize(e: PointerEvent, direction: string) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    void invoke("plugin:window|start_resize_dragging", {
+      label: "mini",
+      value: direction,
+    }).catch(() => notify("Не удалось изменить размер окна", true));
   }
-
   async function toggleMode() {
-    videoMode = !videoMode;
     try {
       await invoke("mini_window", {
         action: "resize",
-        corner: model?.corner || "Слева снизу",
-        videoMode,
+        corner: pref.miniCorner,
+        videoMode: !videoMode,
       });
-    } catch {}
-  }
-
-  function togglePlay() {
-    if (!hasDirectStream || !videoEl) {
-      send("toggle");
-      return;
-    }
-    if (videoEl.paused) {
-      videoEl
-        .play()
-        .then(() => {
-          localPaused = false;
-          if (splitAudio && audioEl) {
-            audioEl.currentTime = videoEl!.currentTime;
-            audioEl.play().catch(() => {});
-          }
-          syncBack(false);
-        })
-        .catch(() => {
-          localPaused = true;
-        });
-    } else {
-      videoEl.pause();
-      audioEl?.pause();
-      localPaused = true;
-      syncBack(false);
+      videoMode = !videoMode;
+    } catch {
+      notify("Не удалось переключить вид плеера", true);
     }
   }
-
-  function seekTo(sec: number) {
-    if (!videoEl || !hasDirectStream) return;
-    videoEl.currentTime = sec;
-    localTime = sec;
-    if (splitAudio && audioEl) audioEl.currentTime = sec;
-    liveCue = cueAt(liveCues.length ? liveCues : (model?.cues ?? []), sec);
-    syncBack(false);
-  }
-
-  async function attachStream(state: PanelState) {
-    if (!videoEl) return;
-    const stream = state.stream;
-    const streamId =
-      state.video.platform +
-      state.video.id +
-      "|" +
-      (stream?.hls || stream?.url || "") +
-      "|" +
-      (stream?.audio || "");
-    if (!stream?.hls && !stream?.url) {
-      stopMedia();
-      return;
-    }
-    if (streamId === loadedKey) {
-      if (state.cues?.length) {
-        liveCues = state.cues;
-        liveCue = cueAt(liveCues, videoEl.currentTime || localTime);
-      }
-      if (videoEl) {
-        videoEl.volume = state.volume;
-        videoEl.playbackRate = state.rate;
-        if (state.paused && !videoEl.paused) {
-          videoEl.pause();
-          audioEl?.pause();
-          localPaused = true;
-        }
-      }
-      if (audioEl) {
-        audioEl.volume = state.volume;
-        audioEl.playbackRate = state.rate;
-      }
-      return;
-    }
-
-    stopMedia();
-    loadedKey = streamId;
-    localTime = state.time || 0;
-    localDuration = state.duration || state.video.duration || 0;
-    localPaused = state.paused;
-    liveCues = state.cues ?? [];
-    liveCue = cueAt(liveCues, localTime);
-
-    videoEl.volume = state.volume;
-    videoEl.muted = localMuted;
-    videoEl.playbackRate = state.rate;
-
-    if (stream.hls) {
-      const { default: H } = await import("hls.js");
-      if (loadedKey !== streamId || !videoEl) return;
-      hls = new H({
-        maxBufferLength: 15,
-        backBufferLength: 10,
-        startPosition: state.time > 0 ? state.time : -1,
-      });
-      hls.on(H.Events.MANIFEST_PARSED, () => {
-        if (!videoEl || loadedKey !== streamId) return;
-        videoEl.volume = state.volume;
-        videoEl.playbackRate = state.rate;
-        if (!state.paused) {
-          videoEl
-            .play()
-            .then(() => (localPaused = false))
-            .catch(() => (localPaused = true));
-        }
-      });
-      hls.loadSource(stream.hls);
-      hls.attachMedia(videoEl);
-    } else if (stream.url) {
-      splitAudio = !!stream.audio;
-      if (stream.audio && audioEl) {
-        audioEl.src = stream.audio;
-        audioEl.volume = state.volume;
-        audioEl.muted = localMuted;
-        audioEl.playbackRate = state.rate;
-      }
-      videoEl.src = stream.url;
-    }
-  }
-
-  function onIncoming(data: PanelState | null) {
-    if (!data) {
-      stopMedia();
-      model = undefined;
-      return;
-    }
-    model = data;
-    if (hasDirectStream && videoEl) {
-      void attachStream(data);
-    }
-  }
-
-  $effect(() => {
-    if (model && videoEl && hasDirectStream) {
-      void attachStream(model);
-    }
-  });
-
-  $effect(() => {
-    if (videoEl) videoEl.muted = localMuted;
-    if (audioEl) audioEl.muted = localMuted;
-  });
-
-  onMount(() => {
-    channel.onmessage = ({ data }) => onIncoming(data);
-    const unlistenState = listen<PanelState>("mini-state", ({ payload }) => {
-      onIncoming(payload);
-    });
-    const unlistenStop = listen("mini-stop", () => {
-      stopMedia();
-    });
-    const unlistenCmd = listen<"pause" | "play">("mini-command", ({ payload }) => {
-      if (!videoEl || !hasDirectStream) return;
-      if (payload === "pause" && !videoEl.paused) {
-        videoEl.pause();
-        audioEl?.pause();
-        localPaused = true;
-      } else if (payload === "play" && videoEl.paused) {
-        videoEl
-          .play()
-          .then(() => {
-            localPaused = false;
-            if (splitAudio && audioEl) {
-              audioEl.currentTime = videoEl!.currentTime;
-              audioEl.play().catch(() => {});
-            }
-          })
-          .catch(() => (localPaused = true));
-      }
-    });
-    const unlistenCues = listen<Cue[]>("mini-cues", ({ payload }) => {
-      if (Array.isArray(payload)) {
-        liveCues = payload;
-        liveCue = cueAt(liveCues, videoEl?.currentTime ?? localTime);
-      }
-    });
-    const cueTick = window.setInterval(() => {
-      if (hasDirectStream && videoEl && model) {
-        const t = videoEl.currentTime;
-        localTime = t;
-        liveCue = cueAt(liveCues.length ? liveCues : (model.cues ?? []), t);
-        if (!videoEl.paused && Date.now() - lastSyncSent > 1000) {
-          lastSyncSent = Date.now();
-          syncBack(false);
-        }
-      }
-    }, 180);
-
-    send("ready");
-
-    return () => {
-      clearInterval(cueTick);
-      stopMedia();
-      void unlistenState.then((f) => f());
-      void unlistenStop.then((f) => f());
-      void unlistenCmd.then((f) => f());
-      void unlistenCues.then((f) => f());
-      channel.close();
-    };
-  });
-
-  const pct = $derived(
-    localDuration > 0 ? Math.min(100, (localTime / localDuration) * 100) : 0,
-  );
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (e.code === "Escape") doDismiss();
-    if (e.code === "Space") {
-      e.preventDefault();
-      togglePlay();
-    }
-    if (e.code === "ArrowRight" && hasDirectStream) {
-      e.preventDefault();
-      seekTo(Math.min(localDuration, localTime + 5));
-    }
-    if (e.code === "ArrowLeft" && hasDirectStream) {
-      e.preventDefault();
-      seekTo(Math.max(0, localTime - 5));
-    }
-  }}
-/>
-
-{#if model}
-  {@const v = model.video}
-  <section
-    class:top={model.top}
-    class:video-mode={videoMode}
-    class:hovered
-    role="group"
-    onpointerenter={() => (hovered = true)}
-    onpointerleave={() => {
-      hovered = false;
-      dragStart = null;
-    }}
-  >
-    <!-- Live video stage (stays mounted even in compact mode so playback & subtitles never interrupt) -->
-    <div class="stage" class:collapsed={!videoMode}>
-      <video
-        bind:this={videoEl}
-        crossorigin="anonymous"
-        poster={v.thumbnail}
-        onloadedmetadata={() => {
-          if (!videoEl || !model) return;
-          localDuration = Number.isFinite(videoEl.duration)
-            ? videoEl.duration
-            : model.duration || v.duration;
-          if (!model.stream?.hls && model.time > 0 && model.time < localDuration - 2) {
-            videoEl.currentTime = model.time;
-          }
-          if (!model.paused) {
-            videoEl
-              .play()
-              .then(() => {
-                localPaused = false;
-                if (splitAudio && audioEl) {
-                  audioEl.currentTime = videoEl!.currentTime;
-                  audioEl.play().catch(() => {});
-                }
-              })
-              .catch(() => (localPaused = true));
-          } else {
-            videoEl.pause();
-            audioEl?.pause();
-            localPaused = true;
-          }
-        }}
-        ontimeupdate={() => {
-          if (!videoEl || !model) return;
-          localTime = videoEl.currentTime;
-          liveCue = cueAt(liveCues.length ? liveCues : (model.cues ?? []), localTime);
-          if (
-            splitAudio &&
-            audioEl &&
-            audioEl.readyState &&
-            Math.abs(localTime - audioEl.currentTime) > 0.25
-          ) {
-            audioEl.currentTime = localTime;
-          }
-        }}
-        onwaiting={() => audioEl?.pause()}
-        onplaying={() => {
-          localPaused = false;
-          if (splitAudio && audioEl && videoEl) {
-            audioEl.currentTime = videoEl.currentTime;
-            audioEl.play().catch(() => {});
-          }
-          if (!stopping) syncBack(false);
-        }}
-        onpause={() => {
-          localPaused = true;
-          audioEl?.pause();
-          if (!stopping) syncBack(false);
-        }}
-        onended={() => {
-          localPaused = true;
-          syncBack(true);
-          if (model?.next) send("next");
-        }}
-      ></video>
-      <audio bind:this={audioEl} crossorigin="anonymous"></audio>
-
-      {#if videoMode}
-        <!-- Drag handle bar on top of video -->
-        <div class="drag-bar" data-tauri-drag-region>
-          <span class="drag-title" data-tauri-drag-region>{v.title}</span>
-          <button
-            class="mini-btn"
-            title="Компактная полоска"
-            onclick={toggleMode}><Minimize2 size={14} /></button
-          >
-          <button
-            class="mini-btn"
-            title="Развернуть Linky"
-            onclick={doRestore}><Maximize2 size={14} /></button
-          >
-          <button
-            class="mini-btn"
-            title="Скрыть мини-плеер · Alt+Shift+O"
-            onclick={doDismiss}><X size={14} /></button
-          >
-        </div>
-
-        {#if !hasDirectStream}
-          <img class="fallback-poster" alt="" src={v.thumbnail || logo} />
-        {/if}
-
-        <button
-          class="stage-hit"
-          aria-label={effectivePaused ? "Воспроизвести" : "Пауза"}
-          onpointerdown={onStagePointerDown}
-          onpointermove={onStagePointerMove}
-          onpointerup={onStagePointerUp}
-          onclick={onStageClick}
-          ondblclick={doRestore}
-        ></button>
-
-        {#if model.subtitles && displayCue}
-          <div class="video-sub" class:upper={model.top}>
-            {displayCue}
-          </div>
-        {/if}
-      {/if}
-    </div>
-
-    {#if hasDirectStream && localDuration > 0}
-      <input
-        class="mini-scrub"
-        type="range"
-        aria-label="Позиция"
-        min="0"
-        max={localDuration}
-        step="0.2"
-        value={localTime}
-        style:--pct={`${pct}%`}
-        oninput={(e) => seekTo(Number(e.currentTarget.value))}
-      />
-    {/if}
-
-    <div class="strip" data-tauri-drag-region>
-      {#if !videoMode}
-        {#key v.platform + v.id}
-          <button
-            class="cover"
-            title="Развернуть Linky"
-            onclick={doRestore}
-          >
-            <img
-              use:preview={v}
-              src={v.thumbnail || logo}
-              alt=""
-              onerror={(e) => {
-                (e.currentTarget as HTMLImageElement).src = logo;
-              }}
-            />
-            <Maximize2 size={15} />
-          </button>
-        {/key}
-      {/if}
-
-      <button class="name" onclick={doRestore} title={v.title}>
-        <strong>{v.title}</strong>
-        <small
-          >{model.error ? "Открыть в Linky" : v.channel || v.platform}</small
-        >
-      </button>
-
+<section
+  class="mini-panel"
+  class:video-mode={videoMode}
+  class:top
+  class:fallback
+  role="group"
+  aria-label="Мини-плеер"
+>
+  {#if videoMode}
+    <div class="stage">
       <button
-        title="Нравится"
-        class:active={model.liked}
-        onclick={() => send("like")}
-      >
-        <Heart size={16} fill={model.liked ? "currentColor" : "none"} />
-      </button>
-
-      <button
-        title="Предыдущее видео"
-        disabled={!model.previous}
+        class="stage-hit"
+        aria-label={paused ? "Воспроизвести" : "Пауза"}
+        onpointerdown={dragStart}
+        onpointermove={dragMove}
+        onpointerup={() => (origin = undefined)}
         onclick={() => {
-          stopMedia();
-          send("previous");
+          if (!dragged) toggle();
         }}
-      >
-        <SkipBack size={16} fill="currentColor" />
-      </button>
-
-      <button
-        class="play"
-        title={effectivePaused ? "Смотреть" : "Пауза"}
-        onclick={togglePlay}
-      >
-        {#if effectivePaused}
-          <Play size={20} fill="currentColor" />
-        {:else}
-          <Pause size={20} fill="currentColor" />
-        {/if}
-      </button>
-
-      <button
-        title="Следующее видео"
-        disabled={!model.next}
-        onclick={() => {
-          stopMedia();
-          send("next");
-        }}
-      >
-        <SkipForward size={16} fill="currentColor" />
-      </button>
-
-      {#if hasDirectStream}
+        ondblclick={restore}
+      ></button>
+      <div class="drag-bar">
         <button
-          title={localMuted ? "Включить звук" : "Выключить звук"}
-          onclick={() => (localMuted = !localMuted)}
+          class="drag-title"
+          onpointerdown={dragStart}
+          onpointermove={dragMove}
+          onpointerup={() => (origin = undefined)}
+          ondblclick={restore}>{v.title}</button
         >
-          {#if localMuted}<VolumeX size={16} />{:else}<Volume2 size={16} />{/if}
-        </button>
-      {/if}
-
-      <button
-        class:active={model.subtitles}
-        title="Субтитры мини-плеера"
-        onclick={() => send("captions")}
-      >
-        <Subtitles size={16} />
-      </button>
-
-      {#if !videoMode}
-        <button
-          title="Показать видео мини-плеер"
-          onclick={toggleMode}
+        <button class="mini-btn" title="Компактная полоска" onclick={toggleMode}
+          ><Minimize2 size={14} /></button
         >
-          <PictureInPicture2 size={16} />
-        </button>
-      {/if}
+        <button class="mini-btn" title="Развернуть Linky" onclick={restore}
+          ><Maximize2 size={14} /></button
+        >
+        <button class="mini-btn" title="Скрыть мини-плеер" onclick={dismiss}
+          ><X size={14} /></button
+        >
+      </div>
+      {#if pref.miniSubs && ui.cue}<div class="video-sub" class:upper={top}>
+          {ui.cue}
+        </div>{/if}
     </div>
-
-    {#if !videoMode && model.subtitles && displayCue}
-      <div class="text">{displayCue}</div>
+  {/if}
+  {#if !fallback && duration > 0}
+    <input
+      class="mini-scrub"
+      type="range"
+      aria-label="Позиция"
+      min="0"
+      max={duration}
+      step="0.2"
+      value={time}
+      style:--pct={`${pct}%`}
+      oninput={(e) => seek(Number(e.currentTarget.value))}
+    />
+  {/if}
+  <div class="strip">
+    {#if !videoMode}
+      <button class="cover" title="Развернуть Linky" onclick={restore}>
+        <img
+          src={v.thumbnail || logo}
+          alt=""
+          draggable="false"
+          onerror={(e) => ((e.currentTarget as HTMLImageElement).src = logo)}
+        />
+        <Maximize2 size={15} />
+      </button>
     {/if}
-  </section>
-{/if}
+    <button
+      class="name"
+      title={v.title}
+      onpointerdown={dragStart}
+      onpointermove={dragMove}
+      onpointerup={() => (origin = undefined)}
+      onclick={() => {
+        if (!dragged) restore();
+      }}
+    >
+      <strong>{v.title}</strong><small
+        >{error ? "Открыть в Linky" : v.channel || v.platform}</small
+      >
+    </button>
+    <button title="Нравится" class:active={liked} onclick={() => like(v)}
+      ><Heart size={16} fill={liked ? "currentColor" : "none"} /></button
+    >
+    <button title="Предыдущее видео" disabled={!previous} onclick={previous}
+      ><SkipBack size={16} fill="currentColor" /></button
+    >
+    <button
+      class="play"
+      title={paused ? "Смотреть" : "Пауза"}
+      onclick={error ? restore : toggle}
+    >
+      {#if paused}<Play size={20} fill="currentColor" />{:else}<Pause
+          size={20}
+          fill="currentColor"
+        />{/if}
+    </button>
+    <button title="Следующее видео" disabled={!next} onclick={next}
+      ><SkipForward size={16} fill="currentColor" /></button
+    >
+    {#if !fallback}
+      <button title={muted ? "Включить звук" : "Выключить звук"} onclick={mute}>
+        {#if muted}<VolumeX size={16} />{:else}<Volume2 size={16} />{/if}
+      </button>
+    {/if}
+    <button
+      class:active={pref.miniSubs}
+      title="Субтитры мини-плеера"
+      onclick={() => (pref.miniSubs = !pref.miniSubs)}
+      ><Subtitles size={16} /></button
+    >
+    {#if !videoMode}
+      <button title="Показать видео" onclick={toggleMode}
+        ><PictureInPicture2 size={16} /></button
+      >
+      <button title="Скрыть мини-плеер" onclick={dismiss}
+        ><X size={14} /></button
+      >
+    {/if}
+  </div>
+  {#if !videoMode && pref.miniSubs && ui.cue}<div class="text">
+      {ui.cue}
+    </div>{/if}
+  {#each edges as edge}
+    <div
+      class="edge {edge}"
+      role="presentation"
+      onpointerdown={(e) => resize(e, edge)}
+    ></div>
+  {/each}
+</section>
 
 <style>
-  :global(html),
-  :global(body),
-  :global(#app) {
-    background: transparent !important;
+  .edge {
+    position: absolute;
+    z-index: 20;
+    touch-action: none;
   }
-
+  .North,
+  .South {
+    height: 6px;
+    left: 12px;
+    right: 12px;
+    cursor: ns-resize;
+  }
+  .West,
+  .East {
+    width: 6px;
+    top: 12px;
+    bottom: 12px;
+    cursor: ew-resize;
+  }
+  .NorthWest,
+  .NorthEast,
+  .SouthEast,
+  .SouthWest {
+    width: 12px;
+    height: 12px;
+  }
+  .NorthWest,
+  .SouthEast {
+    cursor: nwse-resize;
+  }
+  .NorthEast,
+  .SouthWest {
+    cursor: nesw-resize;
+  }
+  .North,
+  .NorthWest,
+  .NorthEast {
+    top: 0;
+  }
+  .South,
+  .SouthWest,
+  .SouthEast {
+    bottom: 0;
+  }
+  .West,
+  .NorthWest,
+  .SouthWest {
+    left: 0;
+  }
+  .East,
+  .NorthEast,
+  .SouthEast {
+    right: 0;
+  }
+  section:not(.video-mode) {
+    background: var(--pop);
+    justify-content: center;
+    padding: 8px;
+  }
+  section:not(.video-mode) .mini-scrub {
+    margin: 0;
+  }
+  section:not(.video-mode) .strip {
+    padding: 0;
+    border: 0;
+    flex-shrink: 1;
+    min-height: 40px;
+  }
+  section:not(.video-mode) .text {
+    flex-shrink: 1;
+    min-height: 0;
+  }
+  section .drag-title,
+  section .name {
+    cursor: grab;
+    touch-action: none;
+  }
+  section .name:active,
+  section .stage-hit:active {
+    cursor: grabbing;
+  }
+  section .drag-title {
+    display: block;
+    text-align: left;
+    height: 30px;
+    min-width: 0;
+  }
+  section.fallback .drag-bar,
+  section.fallback .strip {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  @media (max-width: 385px) {
+    .strip button:not(.name, .cover) {
+      width: 25px;
+    }
+    .strip {
+      gap: 0;
+    }
+    .cover {
+      width: 32px;
+      height: 32px;
+    }
+  }
   section {
+    z-index: 10;
     position: absolute;
     inset: 0;
     display: flex;
@@ -635,7 +368,6 @@
     gap: 0;
     border-radius: 12px;
     overflow: hidden;
-    background: #000000;
   }
 
   section.top:not(.video-mode) {
@@ -648,29 +380,9 @@
     min-height: 0;
     border-radius: 12px;
     overflow: hidden;
-    background: #000000;
   }
 
-  .stage.collapsed {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    opacity: 0;
-    pointer-events: none;
-    overflow: hidden;
-    border: 0;
-  }
-
-  .stage video,
-  .fallback-poster {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-  }
-
-  .stage-hit {
+  section .stage-hit {
     position: absolute;
     inset: 32px 0 0;
     width: 100%;
@@ -678,7 +390,8 @@
     background: transparent !important;
     border-radius: 0;
     z-index: 2;
-    cursor: pointer;
+    cursor: grab;
+    touch-action: none;
   }
 
   .stage-hit:hover,
@@ -705,7 +418,6 @@
     transition: opacity 150ms var(--ease-out);
   }
 
-  section.video-mode.hovered .drag-bar,
   section.video-mode:hover .drag-bar {
     opacity: 1;
     pointer-events: auto;
@@ -813,15 +525,12 @@
     transition: opacity 150ms var(--ease-out);
   }
 
-  section.video-mode.hovered .mini-scrub,
   section.video-mode:hover .mini-scrub,
-  section.video-mode.hovered .strip,
   section.video-mode:hover .strip {
     opacity: 1;
     pointer-events: auto;
   }
 
-  section.video-mode.hovered .video-sub:not(.upper),
   section.video-mode:hover .video-sub:not(.upper) {
     bottom: 62px;
   }
@@ -838,12 +547,6 @@
     overflow: hidden;
     position: relative;
     border: 1px solid var(--line);
-  }
-
-  section.video-mode .strip {
-    border-radius: 0 0 12px 12px;
-    border-top: 0;
-    height: 52px;
   }
 
   button {

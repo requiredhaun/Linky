@@ -3,7 +3,8 @@ use anyhow::{anyhow, bail, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::sync::Mutex;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Video {
@@ -439,6 +440,40 @@ async fn extract_range(
     }
     Ok(serde_json::from_slice(&out.stdout)?)
 }
+impl Source<'_> {
+    async fn playback_info(&self, id: &str) -> Result<Value> {
+        // Only reuse public metadata, never proxy keys (release invalidates those).
+        // Consume hits so a retry after an expired signed URL always goes upstream.
+        static RECENT: Mutex<Vec<(String, Instant, Value)>> = Mutex::new(Vec::new());
+        let cacheable = self.cookies.is_none() && self.safe &&
+            matches!(self.name, "Rutube" | "YouTube");
+        let key = format!("{}:{id}", self.name);
+        if cacheable {
+            let mut recent = RECENT.lock().unwrap();
+            recent.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(120));
+            if let Some(i) = recent.iter().position(|(k, _, _)| k == &key) {
+                return Ok(recent.remove(i).2);
+            }
+        }
+        let info = if self.name == "Rutube" {
+            self.client
+                .get(format!("https://rutube.ru/api/play/options/{id}/?format=json"))
+                .send().await?.error_for_status()?.json().await?
+        } else {
+            self.metadata(id).await?
+        };
+        if cacheable && public(&info, false, false) && info["is_live"] != true {
+            let mut recent = RECENT.lock().unwrap();
+            recent.retain(|(k, _, _)| k != &key);
+            if recent.len() >= 4 {
+                recent.remove(0);
+            }
+            recent.push((key, Instant::now(), info.clone()));
+        }
+        Ok(info)
+    }
+}
+
 impl Provider for Source<'_> {
     async fn metadata(&self, id: &str) -> Result<Value> {
         let url = canonical(self.name, id)?;
@@ -793,16 +828,7 @@ impl Provider for Source<'_> {
             }
         }
         if self.name == "Rutube" {
-            let v: Value = self
-                .client
-                .get(format!(
-                    "https://rutube.ru/api/play/options/{id}/?format=json"
-                ))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
+            let v = self.playback_info(id).await?;
             if !public(&v, allow_restricted, has_cookies) {
                 bail!("Видео недоступно")
             }
@@ -844,7 +870,7 @@ impl Provider for Source<'_> {
                 "thumbnail": v["thumbnail_url"]
             }));
         }
-        let v = self.metadata(id).await?;
+        let v = self.playback_info(id).await?;
         if !public(&v, allow_restricted, has_cookies) {
             bail!("Видео недоступно")
         }

@@ -73,7 +73,7 @@
 
   let size = $state(0);
   let versions = $state({
-    app: "0.3.0",
+    app: "0.4.0",
     ffmpeg: "…",
     yt: "…",
     path: "",

@@ -4,6 +4,9 @@ bin/
 src-tauri/target/
 src-tauri/bin/
 src-tauri/gen/
+installer/target/
+installer/gen/
+installer/payload.zip
 *.exe
 *.dll
 *.log

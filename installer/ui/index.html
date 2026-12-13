@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Установка Linky</title>
+    <link rel="stylesheet" href="setup.css" />
+    <script defer src="setup.js"></script>
+  </head>
+  <body>
+    <header data-tauri-drag-region>
+      <canvas id="wave" width="1440" height="336" aria-hidden="true"></canvas>
+      <div class="brand"><img src="Linky.png" alt="" />Linky</div>
+      <div id="version"></div>
+      <nav>
+        <button id="min" title="Свернуть" aria-label="Свернуть">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 12h14" />
+          </svg>
+        </button>
+        <button id="close" title="Закрыть" aria-label="Закрыть">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m6 6 12 12M18 6 6 18" />
+          </svg>
+        </button>
+      </nav>
+    </header>
+    <main>
+      <section id="config">
+        <h1>Установка Linky</h1>
+        <label for="path">Папка установки</label>
+        <div class="path">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M3 7V5a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"
+            />
+          </svg>
+          <input id="path" spellcheck="false" autocomplete="off" />
+          <button id="browse">Изменить</button>
+        </div>
+        <div class="checks">
+          <label
+            ><input id="desktop" type="checkbox" checked />Ярлык на рабочем
+            столе</label
+          >
+          <label
+            ><input id="start" type="checkbox" checked />Ярлык в меню
+            «Пуск»</label
+          >
+        </div>
+        <footer>
+          <span id="size"></span>
+          <button id="cancel">Отмена</button>
+          <button class="primary" id="install" disabled>
+            Установить
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 12h16m-7-7 7 7-7 7" />
+            </svg>
+          </button>
+        </footer>
+      </section>
+      <section id="progress" hidden>
+        <h1>Устанавливаем Linky</h1>
+        <div class="status">
+          <span id="stage"></span><strong id="percent"></strong>
+        </div>
+        <progress id="bar" max="100" value="0"></progress>
+        <div class="detail" id="file"></div>
+        <footer>После установки можно будет сразу открыть плеер.</footer>
+      </section>
+      <section id="done" hidden>
+        <h1>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" />
+            <path d="m7.5 12 3 3 6-6" /></svg
+          >Linky установлен
+        </h1>
+        <p>Плеер готов к запуску.</p>
+        <div class="detail" id="destination"></div>
+        <footer>
+          <button id="finish">Закрыть</button>
+          <button class="primary" id="launch">
+            <svg class="play" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M6 4v16l13-8Z" /></svg
+            >Открыть Linky
+          </button>
+        </footer>
+      </section>
+      <section id="failure" hidden role="alert">
+        <h1 id="error-title"></h1>
+        <p id="reason"></p>
+        <footer>
+          <button id="back">Назад</button
+          ><button class="primary" id="retry">Повторить</button>
+        </footer>
+      </section>
+    </main>
+  </body>
+</html>

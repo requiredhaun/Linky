@@ -1,6 +1,6 @@
 <script lang="ts">
   import VkPlayer from "./VkPlayer.svelte";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import {
@@ -61,13 +61,13 @@
     p2p,
     createRoom,
     joinRoom,
-    acceptAnswer,
     disconnectP2P,
     sendP2P,
     sendChat,
     onP2PMessage,
   } from "./p2p.svelte";
-  import type { MiniStream } from "./mini";
+  import Mini from "./Mini.svelte";
+  type MiniStream = { hls?: string; url?: string; audio?: string };
   import type Hls from "hls.js";
 
   let {
@@ -82,8 +82,7 @@
     openChannel,
     onRemoteVideo,
     miniActive = false,
-    onCuesUpdate,
-    onUserPause,
+    restore, dismiss, previousMini, nextMini,
   }: {
     v: Video;
     add: (v: Video) => void;
@@ -96,8 +95,10 @@
     openChannel?: (v: Video, tab?: boolean) => void;
     onRemoteVideo?: (video: Video, start: number) => void;
     miniActive?: boolean;
-    onCuesUpdate?: (cues: Cue[]) => void;
-    onUserPause?: (paused: boolean) => void;
+    restore: () => void;
+    dismiss: () => void;
+    previousMini?: () => void;
+    nextMini?: () => void;
   } = $props();
 
   const pref = $derived(db.prefs);
@@ -163,7 +164,10 @@
   let sttErrors = 0;
   let sttSession = 0;
   let lastSttModel = "";
-  let handoffPausing = false;
+  let miniVideo = $state(true);
+  let loadId = 0;
+  let mountId = 0;
+  let pauseRequested = false;
 
   function sttChunkLen() {
     // With Vulkan GPU acceleration, even Large v3 Turbo transcribes a 16s chunk in ~1.4s!
@@ -200,7 +204,7 @@
     }
     parsedCues = dedup;
     refreshCue();
-    onCuesUpdate?.($state.snapshot(parsedCues));
+
   }
 
   async function pumpAutoSubs() {
@@ -305,12 +309,17 @@
     void pumpAutoSubs();
   }
 
-  export function kickAutoSubs() {
+  function kickAutoSubs() {
     sttErrors = 0;
     if (subsWanted() && pref.autoSubs && !hasNonAiSubtitles()) {
       void pumpAutoSubs();
     }
   }
+
+  $effect(() => {
+    if (!miniActive) miniVideo = true;
+    if (miniActive && pref.miniSubs && pref.autoSubs) untrack(kickAutoSubs);
+  });
 
   // Free subtitles panel state (never opens Windows Explorer automatically!)
   let subsOpen = $state(false);
@@ -389,6 +398,7 @@
 
   function switchPlayerDub(targetId: string) {
     if (!targetId || targetId === v.id) return;
+    if (p2p.status !== "idle") disconnectP2P();
     start = video?.currentTime ?? time;
     v.id = targetId;
     void load();
@@ -406,8 +416,9 @@
   let p2pMode = $state<"host" | "guest">("host");
   let remoteCodeInput = $state("");
   let chatInput = $state("");
-  let p2pBusy = $state(false);
-  let suppressP2P = false;
+  let acceptingInvite = false;
+  let pendingTime: number | undefined;
+  let roomWasMuted = false;
   let lastHeartbeat = 0;
 
   // Scrub bar hover preview & dragging
@@ -486,7 +497,7 @@
     time = target;
     if (split && audio?.readyState) audio.currentTime = target;
     refreshCue();
-    if (broadcast && !suppressP2P && p2p.status === "connected") {
+    if (broadcast && p2p.status === "connected") {
       sendP2P({ type: "seek", time: target });
     }
     if (subsWanted() && pref.autoSubs && !hasNonAiSubtitles()) {
@@ -518,7 +529,7 @@
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {}
     controls();
-    if (p2p.status === "connected" && !suppressP2P) {
+    if (p2p.status === "connected") {
       sendP2P({ type: "seek", time: video.currentTime });
     }
   }
@@ -639,13 +650,13 @@
         void pumpAutoSubs();
       }
     }
-    if (split && Math.abs(time - audio.currentTime) > 0.25 && audio.readyState)
-      audio.currentTime = time;
+    if (split && !video.seeking && !audio.seeking && audio.readyState >= 2 &&
+        Math.abs(time - audio.currentTime) > 0.35) audio.currentTime = time;
     if (time > 0 && Date.now() - lastSave > 4000) {
       record();
       lastSave = Date.now();
     }
-    if (p2p.status === "connected" && Date.now() - lastHeartbeat > 2400) {
+    if (p2p.status === "connected" && p2p.role === "host" && !scrubDragging && Date.now() - lastHeartbeat > 2400) {
       lastHeartbeat = Date.now();
       sendP2P({
         type: "heartbeat",
@@ -687,6 +698,7 @@
   }
 
   function resume() {
+    pauseRequested = false;
     ctx?.resume();
     video?.play().catch(() => {
       paused = true;
@@ -695,8 +707,11 @@
 
   function toggle() {
     if (!video) return;
-    if (video.paused) resume();
-    else video.pause();
+    const play = video.paused;
+    if (play) resume();
+    else pause();
+    if (p2p.status === "connected")
+      sendP2P({type:play ? "play" : "pause", time:video.currentTime});
   }
 
   function full() {
@@ -724,78 +739,36 @@
       );
   }
 
-  export function getMiniSnapshot() {
-    const curTime = video?.currentTime ?? time;
-    const wasPaused = video ? video.paused : paused;
-    if (!useVkFallback && video) {
-      handoffPausing = true;
-      video.pause();
-      audio?.pause();
-      queueMicrotask(() => {
-        handoffPausing = false;
-      });
-    }
-    return {
-      stream: useVkFallback ? undefined : activeStream,
-      time: curTime,
-      duration: duration || v.duration || 0,
-      paused: wasPaused,
-      volume: pref.volume,
-      rate,
-      cues: $state.snapshot(parsedCues),
-    };
+  export function leaveAndPause() {
+    if (p2p.status !== "idle") disconnectP2P();
+    pause();
   }
 
-  export function applyMiniSync(
-    syncTime: number,
-    syncPaused: boolean,
-    restorePlay = false,
-  ) {
-    if (useVkFallback || !video) return;
-    if (
-      Number.isFinite(syncTime) &&
-      Math.abs(video.currentTime - syncTime) > 0.4
-    ) {
-      video.currentTime = syncTime;
-      time = syncTime;
-      if (split && audio?.readyState) audio.currentTime = syncTime;
+  function pause() {
+    pauseRequested = true;
+    if (useVkFallback) {
+      if (!ui.playerPaused) vk?.toggle();
+      return;
     }
-    if (restorePlay) {
-      if (!syncPaused) {
-        resume();
-      } else {
-        handoffPausing = true;
-        video.pause();
-        audio?.pause();
-        paused = true;
-        queueMicrotask(() => {
-          handoffPausing = false;
-        });
-      }
-    } else {
-      // Keep main video silent/paused while mini-player owns playback
-      if (!video.paused) {
-        handoffPausing = true;
-        video.pause();
-        audio?.pause();
-        queueMicrotask(() => {
-          handoffPausing = false;
-        });
-      }
-    }
-    refreshCue();
-    if (subsWanted() && pref.autoSubs && !hasNonAiSubtitles()) {
-      void pumpAutoSubs();
-    }
+    video?.pause();
+    audio?.pause();
   }
 
   async function mountHls(hlsUrl: string, seekStart: number) {
+    const currentMount = ++mountId;
     const { default: H } = await import("hls.js");
-    if (disposed || !video) return;
+    if (disposed || !video || currentMount !== mountId) return;
     hls?.destroy();
     hls = new H({
-      maxBufferLength: 20,
-      backBufferLength: 15,
+      // Keep headroom for slow segments, but bound memory on low-bitrate video.
+      maxBufferLength: 45,
+      maxMaxBufferLength: 90,
+      backBufferLength: 20,
+      capLevelToPlayerSize: quality === "Авто",
+      capLevelOnFPSDrop: true,
+      testBandwidth: false,
+      startLevel: quality === "Авто" ? -1 : undefined,
+      abrEwmaDefaultEstimate: 850_000,
       startPosition: seekStart > 0 ? seekStart : -1,
     });
     activeStream = { hls: hlsUrl };
@@ -815,12 +788,19 @@
         );
       }
       if (!data.hls_levels?.length && quality !== "Авто") applyQuality();
-      resume();
+      if (!pauseRequested && !p2p.shared) resume();
       if (subsWanted() && pref.autoSubs && !hasNonAiSubtitles()) {
         void pumpAutoSubs();
       }
     });
+    let recoveredAt = 0;
     hls.on(H.Events.ERROR, (_, details) => {
+      if (details.fatal && hls && details.type === H.ErrorTypes.MEDIA_ERROR &&
+          Date.now() - recoveredAt > 15000) {
+        recoveredAt = Date.now();
+        hls.recoverMediaError();
+        return;
+      }
       if (details.fatal) {
         error = "Поток прерван. Попробуйте загрузить видео ещё раз.";
         loading = false;
@@ -831,14 +811,14 @@
   }
 
   function applyQuality() {
-    const target = parseInt(quality) || Infinity;
+    // Separate MP4s and single-level playlists have no adaptive bitrate.
+    // Avoid starting 4K/8K in a small window. Manual choices remain unrestricted.
+    const viewport = (frame?.clientWidth || 1280) * window.devicePixelRatio;
+    const autoHeight = viewport > 1366 ? 1080 : 720;
+    const target = parseInt(quality) || autoHeight;
     const height = heights.find((h) => h <= target) ?? heights.at(-1);
     if (data.hls_levels?.length) {
-      const level =
-        quality === "Авто"
-          ? data.hls_levels[0]
-          : (data.hls_levels.find((l) => l.height === height) ??
-            data.hls_levels[0]);
+      const level = data.hls_levels.find((l) => l.height === height) ?? data.hls_levels[0];
       if (level) {
         const cur = video?.currentTime || start;
         void mountHls(level.url, cur);
@@ -846,7 +826,8 @@
       return;
     }
     if (hls) {
-      hls.currentLevel =
+      hls.capLevelToPlayerSize = quality === "Авто";
+      hls.nextLevel =
         quality === "Авто"
           ? -1
           : hls.levels.findIndex((l) => l.height === height);
@@ -857,7 +838,9 @@
     start = video.currentTime || start;
     split = !!s.audio;
     activeStream = { url: s.url, audio: s.audio };
-    if (s.audio) audio.src = s.audio;
+    if (s.audio) {
+      if (audio.src !== s.audio) audio.src = s.audio;
+    }
     else audio.removeAttribute("src");
     video.src = s.url;
   }
@@ -877,6 +860,12 @@
   }
 
   async function load() {
+    const currentLoad = ++loadId;
+    pauseRequested = p2p.shared?.paused ?? false;
+    mountId++;
+    sttSession++;
+    // Parse the local HLS library while the provider resolves the stream.
+    void import("hls.js").catch(() => {});
     loading = true;
     error = "";
     useVkFallback = false;
@@ -899,7 +888,7 @@
         codec: pref.codec,
         lang: pref.subLang,
       });
-      if (disposed) return;
+      if (disposed || currentLoad !== loadId) return;
       data = result;
       if (data.resolved_id) v.id = data.resolved_id;
       if (data.title) v.title = data.title;
@@ -926,14 +915,15 @@
 
       if (data.subtitle) {
         void fetchSubtitles(data.subtitle).then((cues) => {
-          if (!disposed && cues.length) {
+          if (disposed || currentLoad !== loadId) return;
+          if (cues.length) {
             sttUsingAi = false;
             parsedCues = cues;
             activeSubLabel =
               data.subtitles_list?.[0]?.label || `Субтитры (${pref.subLang})`;
             refreshCue();
-            onCuesUpdate?.($state.snapshot(parsedCues));
-          } else if (!disposed && subsWanted() && pref.autoSubs) {
+
+          } else if (subsWanted() && pref.autoSubs) {
             void pumpAutoSubs();
           }
         });
@@ -953,9 +943,15 @@
         throw new Error("Не удалось получить видеопоток");
       }
     } catch (e) {
-      if (!disposed) {
+      if (!disposed && currentLoad === loadId) {
         if (v.platform === "VK Видео") {
-          // Graceful fallback to embedded VK player only when direct stream extraction fails
+          if (p2p.role === "guest") {
+            disconnectP2P();
+            loading = false;
+            error = "Для совместного просмотра нужен прямой поток VK Видео.";
+            return;
+          }
+          if (p2p.status !== "idle") disconnectP2P();
           useVkFallback = true;
           loading = false;
           return;
@@ -969,10 +965,15 @@
   function ready() {
     loading = false;
     duration = Number.isFinite(video.duration) ? video.duration : v.duration;
-    if (start > 0 && start < duration - 4) video.currentTime = start;
+    if (!hls && start > 0 && start < duration - 4) video.currentTime = start;
     start = 0;
     video.playbackRate = audio.playbackRate = rate;
-    resume();
+    if (pendingTime !== undefined) {
+      seekTo(pendingTime, false);
+      pendingTime = undefined;
+    }
+    if (!pauseRequested) resume();
+    if (p2p.status === "connected") broadcastCurrentVideo();
     if (subsWanted() && pref.autoSubs && !hasNonAiSubtitles()) {
       void pumpAutoSubs();
     }
@@ -1008,56 +1009,37 @@
     }
   });
 
-  async function handleCreateP2P() {
-    p2pBusy = true;
+  async function copyInvitation() {
     try {
-      const code = await createRoom();
-      await navigator.clipboard.writeText(code).catch(() => {});
-      notify("Код приглашения создан и скопирован");
+      await navigator.clipboard.writeText(p2p.inviteCode);
+      notify("Код скопирован");
     } catch {
-      notify("Не удалось создать P2P-комнату", true);
-    } finally {
-      p2pBusy = false;
-    }
-  }
-
-  async function handleAcceptAnswer() {
-    if (!remoteCodeInput.trim()) return;
-    p2pBusy = true;
-    try {
-      await acceptAnswer(remoteCodeInput);
-      remoteCodeInput = "";
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      p2pBusy = false;
-    }
-  }
-
-  async function handleJoinP2P() {
-    if (!remoteCodeInput.trim()) return;
-    p2pBusy = true;
-    try {
-      const answer = await joinRoom(remoteCodeInput);
-      await navigator.clipboard.writeText(answer).catch(() => {});
-      remoteCodeInput = "";
-      notify("Код ответа создан и скопирован — отправьте его другу");
-    } catch (e) {
-      notify(String(e), true);
-    } finally {
-      p2pBusy = false;
+      notify("Выделите код и нажмите Ctrl+C", true);
     }
   }
 
   function broadcastCurrentVideo() {
     if (p2p.status !== "connected") return;
-    sendP2P({
-      type: "video",
-      video: $state.snapshot(v),
-      time: video?.currentTime ?? time,
-      paused: video ? video.paused : paused,
-      rate,
-    });
+    if (p2p.role === "guest") {
+      sendP2P({type:"request"});
+    } else if (video && !loading) {
+      sendP2P({
+        type: "video", video: v, time: video.currentTime,
+        paused: video.paused, rate,
+      });
+    }
+  }
+
+  function syncPlayback(at: number, stopped: boolean, speed: number, tolerance: number) {
+    rate = speed;
+    pauseRequested = stopped;
+    if (!video || loading || !video.readyState) {
+      pendingTime = at;
+      return;
+    }
+    if (!video.seeking && Math.abs(video.currentTime - at) > tolerance) seekTo(at, false);
+    if (stopped && !video.paused) pause();
+    else if (!stopped && video.paused) resume();
   }
 
   onMount(() => {
@@ -1080,57 +1062,62 @@
       },
     );
 
-    const unsubP2P = onP2PMessage(
-      (msg) => {
-        if (msg.type === "video") {
-          if (key(msg.video) !== key(v)) {
-            onRemoteVideo?.(msg.video, msg.time);
-            return;
-          }
-          suppressP2P = true;
-          seekTo(msg.time, false);
-          rate = msg.rate || 1;
-          if (msg.paused) video?.pause();
-          else resume();
-          setTimeout(() => (suppressP2P = false), 350);
-          return;
-        }
-        if (!video) return;
-        suppressP2P = true;
-        if (msg.type === "play") {
-          if (Math.abs(video.currentTime - msg.time) > 0.8)
-            seekTo(msg.time, false);
-          resume();
-        } else if (msg.type === "pause") {
-          seekTo(msg.time, false);
-          video.pause();
-        } else if (msg.type === "seek") {
-          seekTo(msg.time, false);
-        } else if (msg.type === "rate") {
-          rate = msg.rate;
-        } else if (msg.type === "heartbeat") {
-          if (Math.abs(video.currentTime - msg.time) > 1.5)
-            seekTo(msg.time, false);
-          if (msg.paused && !video.paused) video.pause();
-          else if (!msg.paused && video.paused) resume();
-        }
-        setTimeout(() => (suppressP2P = false), 300);
-      },
-      () => {
-        if (p2p.role === "host") broadcastCurrentVideo();
-      },
-    );
-
-    // If P2P already connected and host switched episode/video, notify peer
-    if (p2p.status === "connected" && p2p.role === "host") {
-      broadcastCurrentVideo();
-    }
-
     rate = pref.speed;
     quality = pref.quality;
     duration = v.duration;
     start = offset ?? (pref.remember ? position(v) : 0);
 
+    // One room is scoped to the invited video. A change of page ends the
+    // session, except for the initial jump to the host's video.
+    if (p2p.role === "guest" && p2p.shared) {
+      muted = true;
+      p2pOpen = true;
+      rate = p2p.shared.rate;
+      start = p2p.shared.time;
+    }
+    const unsubP2P = onP2PMessage(
+      (msg) => {
+        if (disposed || acceptingInvite) return;
+        if (msg.type === "request") {
+          if (p2p.role === "host") broadcastCurrentVideo();
+          return;
+        }
+        if (msg.type === "video") {
+          if (key(msg.video) !== key(v)) {
+            acceptingInvite = true;
+            pause();
+            onRemoteVideo?.($state.snapshot(msg.video), msg.time);
+          } else syncPlayback(msg.time, msg.paused, msg.rate, 0.4);
+          return;
+        }
+        if (!video) return;
+        if (msg.type === "play" || msg.type === "pause") {
+          syncPlayback(msg.time, msg.type === "pause", rate, 0.35);
+        } else if (msg.type === "seek") {
+          if (loading) pendingTime = msg.time;
+          else seekTo(msg.time, false);
+        } else if (msg.type === "rate") {
+          rate = msg.rate;
+        } else if (msg.type === "heartbeat" && !scrubDragging) {
+          syncPlayback(msg.time, msg.paused, msg.rate, 1.5);
+        }
+      },
+      () => {
+        if (p2p.role === "host") broadcastCurrentVideo();
+        else {
+          remoteCodeInput = "";
+          roomWasMuted = muted;
+          muted = true;
+          pause();
+        }
+      },
+      () => {
+        pause();
+        muted = roomWasMuted;
+      },
+    );
+
+    const media = [video, audio];
     const tracks = video.textTracks;
     tracks.addEventListener("addtrack", refreshCue);
     tracks.addEventListener("removetrack", refreshCue);
@@ -1144,10 +1131,6 @@
       compressor.connect(ctx.destination);
     }
 
-    if (pref.sponsor && v.platform === "YouTube") {
-      void loadSponsorSegments();
-    }
-
     void load();
     controls();
 
@@ -1156,6 +1139,7 @@
       void unlistenStt.then((f) => f());
       unsubP2P();
       disposed = true;
+      if (!acceptingInvite && p2p.status !== "idle") disconnectP2P();
       clearTimeout(undoTimer);
       tracks.removeEventListener("addtrack", refreshCue);
       tracks.removeEventListener("removetrack", refreshCue);
@@ -1164,8 +1148,12 @@
       clearTimeout(hideTimer);
       record(video?.ended);
       hls?.destroy();
-      video?.pause();
-      audio?.pause();
+      // Svelte may clear bind:this before this cleanup runs.
+      for (const element of media) {
+        element.pause();
+        element.removeAttribute("src");
+        element.load();
+      }
       ctx?.close();
       invoke("release");
     };
@@ -1176,7 +1164,7 @@
   );
 </script>
 
-<div class="watch">
+<div class="watch" class:mini={miniActive} class:strip-mode={miniActive && !miniVideo}>
   {#if v.platform === "Аниме" && ((data.dub_switches && data.dub_switches.length > 0) || (data.seasons && data.seasons.length > 1))}
     <div class="player-top-bar">
       {#if data.dub_switches && data.dub_switches.length > 0}
@@ -1256,62 +1244,34 @@
         poster={v.thumbnail}
         onloadedmetadata={ready}
         ontimeupdate={progress}
-        onwaiting={() => audio.pause()}
+        onwaiting={() => audio?.pause()}
         onplay={() => {
-          if (miniActive) {
-            handoffPausing = true;
-            video.pause();
-            audio?.pause();
-            paused = true;
-            queueMicrotask(() => {
-              handoffPausing = false;
-            });
-            return;
-          }
           paused = false;
           controls();
         }}
         onplaying={() => {
-          if (miniActive) {
-            handoffPausing = true;
-            video.pause();
-            audio?.pause();
-            paused = true;
-            queueMicrotask(() => {
-              handoffPausing = false;
-            });
-            return;
-          }
+          if (disposed || !video || !audio || video.paused) return;
           paused = false;
           controls();
           if (split) {
-            audio.currentTime = video.currentTime;
+            if (Math.abs(audio.currentTime - video.currentTime) > 0.1)
+              audio.currentTime = video.currentTime;
             audio.play().catch(() => notify("Аудиопоток недоступен", true));
-          }
-          if (!suppressP2P && p2p.status === "connected") {
-            sendP2P({ type: "play", time: video.currentTime });
-          }
-          if (!handoffPausing && miniActive) {
-            onUserPause?.(false);
           }
         }}
         onpause={() => {
+          if (disposed) return;
           paused = true;
           audio.pause();
-          if (!suppressP2P && p2p.status === "connected") {
-            sendP2P({ type: "pause", time: video.currentTime });
-          }
-          if (!handoffPausing && miniActive) {
-            onUserPause?.(true);
-          }
         }}
         onended={() => {
           record(true);
-          if (pref.next && following) next(following);
+          if (pref.next && following && p2p.role !== "guest") next(following);
         }}
         onerror={() => {
           if (!disposed && !loading) {
-            if (v.platform === "VK Видео") {
+            if (v.platform === "VK Видео" && p2p.role !== "guest") {
+              if (p2p.status !== "idle") disconnectP2P();
               useVkFallback = true;
             } else {
               error = "Формат недоступен в WebView2";
@@ -1346,7 +1306,7 @@
         </div>
       {/if}
 
-      <audio bind:this={audio} crossorigin="anonymous"></audio>
+      <audio bind:this={audio} preload="auto" crossorigin="anonymous"></audio>
 
       <button
         class="hit"
@@ -1541,7 +1501,7 @@
                 selectActive = false;
                 e.currentTarget.blur();
                 controls();
-                if (p2p.status === "connected" && !suppressP2P) {
+                if (p2p.status === "connected") {
                   sendP2P({ type: "rate", rate });
                 }
               }}
@@ -1588,6 +1548,14 @@
         </div>
       {/if}
     </div>
+  {/if}
+
+  {#if miniActive}
+    <Mini {v} {liked} {muted} {duration} {time} {restore} {dismiss}
+      bind:videoMode={miniVideo}
+      paused={ui.playerPaused} {error} fallback={useVkFallback}
+      toggle={() => shortcut(6)} mute={() => shortcut(8)}
+      seek={seekTo} previous={previousMini} next={nextMini} />
   {/if}
 
   {#key v.platform + v.id}
@@ -1652,7 +1620,8 @@
 
         <button
           class:p2p-active={p2p.status === "connected"}
-          title="Совместный просмотр Peer-to-Peer без серверов"
+          title="Совместный просмотр по коду"
+          disabled={useVkFallback || !!error}
           onclick={() => (p2pOpen = !p2pOpen)}
         >
           <Users size={16} />
@@ -1780,19 +1749,16 @@
         <div class="p2p-panel">
           <div class="p2p-head">
             <div>
-              <strong>Совместный просмотр · Peer-to-Peer</strong>
-              <small
-                >Прямое шифрованное соединение WebRTC между приложениями Linky
-                без промежуточных серверов</small
-              >
+              <strong>Совместный просмотр</strong>
+              <small>Комната для одного видео. Звук каждый настраивает у себя.</small>
             </div>
             {#if p2p.status !== "idle"}
               <button
                 class="danger-btn"
-                onclick={() => disconnectP2P(true)}
+                onclick={() => disconnectP2P()}
               >
                 <Unplug size={15} />
-                Отключиться
+                {p2p.status === "connected" ? "Отключиться" : "Отменить"}
               </button>
             {/if}
           </div>
@@ -1802,7 +1768,12 @@
               <span class="p2p-dot"></span>
               <span>Синхронизация активна · пинг {p2p.rtt || "…"} мс</span>
               <div class="spacer"></div>
-              <button onclick={broadcastCurrentVideo}>Синхронизировать сейчас</button>
+              {#if p2p.role === "guest"}
+                <button class:primary={muted} onclick={() => { muted = !muted; }}>
+                  {#if muted}<VolumeX size={15}/> Включить звук{:else}<Volume2 size={15}/> Выключить звук{/if}
+                </button>
+              {/if}
+              <button onclick={broadcastCurrentVideo}>Синхронизировать</button>
             </div>
             <div class="p2p-chat">
               {#if p2p.messages.length}
@@ -1833,95 +1804,36 @@
                 </button>
               </form>
             </div>
+          {:else if p2p.status === "waiting"}
+            <div class="code-row">
+              <input class="invite" readonly aria-label="Код комнаты" value={p2p.inviteCode} onclick={e=>e.currentTarget.select()}/>
+              <button class="primary" onclick={copyInvitation}><Copy size={15}/> Копировать код</button>
+            </div>
+            <small>Отправьте код другу. Он действует 5 минут и только для одного подключения.</small>
+          {:else if p2p.status !== "idle"}
+            <div class="room-progress" role="status"><span class="p2p-dot"></span>
+              {p2p.status === "creating" ? "Создаём комнату…" : "Подключаемся к другу…"}
+            </div>
           {:else}
             <div class="p2p-tabs">
-              <button
-                class:selected={p2pMode === "host"}
-                onclick={() => (p2pMode = "host")}
-                >Создать комнату</button
-              >
-              <button
-                class:selected={p2pMode === "guest"}
-                onclick={() => (p2pMode = "guest")}
-                >Присоединиться</button
-              >
+              <button class:selected={p2pMode === "host"} onclick={() => { p2pMode = "host"; p2p.error = ""; }}>Создать комнату</button>
+              <button class:selected={p2pMode === "guest"} onclick={() => { p2pMode = "guest"; p2p.error = ""; }}>По коду</button>
             </div>
-
             {#if p2pMode === "host"}
               <div class="p2p-step">
-                <button
-                  class="primary"
-                  class:loading={p2pBusy && p2p.status === "creating"}
-                  disabled={p2pBusy}
-                  onclick={handleCreateP2P}
-                >
-                  <span class="btn-label">1. Создать код приглашения</span>
+                <button class="primary" disabled={loading} onclick={() => void createRoom()}>
+                  <Users size={16}/> Получить код
                 </button>
-
-                {#if p2p.inviteCode}
-                  <div class="code-row">
-                    <input readonly value={p2p.inviteCode} />
-                    <button
-                      onclick={() => {
-                        void navigator.clipboard.writeText(p2p.inviteCode);
-                        notify("Код приглашения скопирован");
-                      }}
-                    >
-                      <Copy size={15} />
-                      Копировать
-                    </button>
-                  </div>
-                  <div class="code-row">
-                    <input
-                      bind:value={remoteCodeInput}
-                      placeholder="2. Вставьте код ответа друга (LINKY2-…)"
-                    />
-                    <button
-                      class="primary"
-                      disabled={!remoteCodeInput.trim() || p2pBusy}
-                      onclick={handleAcceptAnswer}
-                    >
-                      Подключить
-                    </button>
-                  </div>
-                {/if}
               </div>
             {:else}
-              <div class="p2p-step">
-                <div class="code-row">
-                  <input
-                    bind:value={remoteCodeInput}
-                    placeholder="1. Вставьте код приглашения (LINKY1-…)"
-                  />
-                  <button
-                    class="primary"
-                    class:loading={p2pBusy}
-                    disabled={!remoteCodeInput.trim() || p2pBusy}
-                    onclick={handleJoinP2P}
-                  >
-                    <span class="btn-label">Создать ответ</span>
-                  </button>
-                </div>
-
-                {#if p2p.answerCode}
-                  <div class="code-row">
-                    <input readonly value={p2p.answerCode} />
-                    <button
-                      class="primary"
-                      onclick={() => {
-                        void navigator.clipboard.writeText(p2p.answerCode);
-                        notify("Код ответа скопирован — отправьте его хосту");
-                      }}
-                    >
-                      <Copy size={15} />
-                      Копировать ответ
-                    </button>
-                  </div>
-                  <small>Отправьте этот код хосту — после вставки видео синхронизируется автоматически.</small>
-                {/if}
-              </div>
+              <form class="code-row" onsubmit={(e)=>{e.preventDefault(); void joinRoom(remoteCodeInput);}}>
+                <input class="invite" aria-label="Код комнаты" bind:value={remoteCodeInput}
+                  autocomplete="off" maxlength="24" placeholder="ABCDE-23456" spellcheck="false"/>
+                <button class="primary" disabled={!remoteCodeInput.trim()} type="submit">Подключиться</button>
+              </form>
+              <small>Откроется видео друга. При входе звук выключен.</small>
             {/if}
-
+            <small>Для соединения используется PeerJS Cloud. Linky не передаёт микрофон и экран.</small>
             {#if p2p.error}
               <small class="p2p-err">{p2p.error}</small>
             {/if}
@@ -2018,6 +1930,31 @@
   .watch {
     max-width: 1240px;
     margin: 0 auto;
+  }
+
+  .watch.mini {
+    position: fixed;
+    inset: 0;
+    max-width: none;
+    overflow: hidden;
+    background: #000;
+  }
+  .mini > :global(*:not(.frame, .vk, .mini-panel)) { display: none; }
+  .mini .frame {
+    width: 100%; height: 100%; max-height: none;
+    aspect-ratio: auto; border-radius: 0;
+  }
+  .mini .frame > :global(*:not(video, .message)) { display: none; }
+  .mini .frame .message { font-size: 12px; }
+  .mini :global(.vk) {
+    position: absolute;
+    inset: 34px 7px 54px;
+    aspect-ratio: auto;
+    max-height: none;
+  }
+  .mini.strip-mode .frame, .mini.strip-mode :global(.vk) {
+    visibility: hidden;
+    height: 0; width: 0;
   }
 
   .player-top-bar {
@@ -2479,13 +2416,22 @@
     width: 100%;
   }
 
-  .code-row input {
+  .code-row input.invite {
+    min-width: 0;
+    max-width: 260px;
     flex: 1;
+    text-transform: uppercase;
+    letter-spacing: .12em;
+    font-weight: 700;
+    color: var(--mint);
+    user-select: text;
     font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-    font-size: 12px;
+    font-size: 17px;
   }
 
+  .room-progress { display:flex; gap:10px; align-items:center; color:var(--mint); }
   .p2p-connected-bar {
+    flex-wrap:wrap;
     display: flex;
     align-items: center;
     gap: 10px;
