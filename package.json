@@ -1,0 +1,29 @@
+{
+  "name": "linky",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "tauri": "tauri",
+    "check": "svelte-check --tsconfig ./tsconfig.json"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@fontsource-variable/manrope": "latest",
+    "@fontsource-variable/unbounded": "latest",
+    "hls.js": "^1",
+    "@lucide/svelte": "latest",
+    "svelte": "^5"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^6",
+    "vite": "^7",
+    "typescript": "^5",
+    "svelte-check": "^4",
+    "@tauri-apps/cli": "^2",
+    "prettier": "^3",
+    "prettier-plugin-svelte": "^3"
+  }
+}

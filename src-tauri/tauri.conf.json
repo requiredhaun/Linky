@@ -1,0 +1,38 @@
+{
+  "productName": "Linky",
+  "version": "0.3.0",
+  "identifier": "app.linky.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Linky",
+        "width": 1210,
+        "height": 780,
+        "minWidth": 800,
+        "minHeight": 540,
+        "center": true,
+        "decorations": false,
+        "backgroundColor": "#0b0b0b"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* https:; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; media-src 'self' blob: http://127.0.0.1:* https:; worker-src 'self' blob:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "resources": ["bin/*.exe", "bin/*.dll"],
+    "windows": {
+      "nsis": { "languages": ["Russian"], "compression": "zlib" },
+      "webviewInstallMode": { "type": "downloadBootstrapper" }
+    }
+  }
+}
