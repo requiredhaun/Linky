@@ -84,6 +84,7 @@ pub async fn mini_window(
     action: String,
     corner: String,
     video_mode: Option<bool>,
+    aspect: Option<f64>,
 ) -> Result<(), String> {
     static GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = GUARD.lock().await;
@@ -101,6 +102,20 @@ pub async fn mini_window(
             return Ok(());
         }
         let expanded = video_mode.unwrap_or(true);
+        let ratio = if expanded {
+            aspect
+                .filter(|n| n.is_finite() && *n > 0.)
+                .unwrap_or(16. / 9.)
+        } else {
+            0.
+        };
+        if action == "aspect"
+            && app
+                .get_webview("main")
+                .is_none_or(|v| v.window().label() != "mini")
+        {
+            return Ok(());
+        }
         let panel = match app.get_window("mini") {
             Some(panel) => panel,
             None => WindowBuilder::new(&app, "mini")
@@ -111,12 +126,13 @@ pub async fn mini_window(
                 .focused(false)
                 .decorations(false)
                 .resizable(true)
+                .maximizable(false)
                 .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .build()?,
         };
-        let resize = action == "resize";
+        let resize = action == "resize" || action == "aspect";
         let keep_position = resize || *LAST_CORNER.lock().unwrap() == corner;
         let monitor = if keep_position { &panel } else { &main }
             .current_monitor()?
@@ -127,18 +143,13 @@ pub async fn mini_window(
         let margin = (18. * scale).round() as i32;
         let old_pos = panel.outer_position()?;
         let old_size = panel.inner_size()?;
-        let width = old_size
-            .width
-            .max((320. * scale) as u32)
-            .min(area.size.width);
-        let height = if !expanded {
-            (116. * scale).round() as u32
-        } else if resize || old_size.height < (180. * scale) as u32 {
-            width * 9 / 16
-        } else {
-            old_size.height
-        }
-        .min(area.size.height);
+        let (width, height) = crate::sizing::fit(
+            old_size.width as f64,
+            ratio,
+            scale,
+            area.size.width,
+            area.size.height,
+        );
         let left = area.position.x;
         let top = area.position.y;
         let right = left + (area.size.width - width) as i32;
@@ -151,22 +162,28 @@ pub async fn mini_window(
             left + margin
         };
         let y = if keep_position {
-            old_pos.y
+            if old_pos.y - top > bottom - old_pos.y {
+                old_pos.y + old_size.height as i32 - height as i32
+            } else {
+                old_pos.y
+            }
         } else if corner.ends_with("сверху") {
             top + margin
         } else {
             bottom - margin
         };
-        panel.set_min_size(Some(tauri::LogicalSize::new(
-            320.,
-            if expanded { 180. } else { 72. },
-        )))?;
+        let (min_w, min_h) =
+            crate::sizing::fit(0., ratio, scale, area.size.width, area.size.height);
+        panel.set_min_size(Some(tauri::PhysicalSize::new(min_w, min_h)))?;
+        crate::sizing::install(&panel, ratio)?;
         panel.set_size(tauri::PhysicalSize::new(width, height))?;
         panel.set_position(PhysicalPosition::new(
             x.clamp(left, right),
             y.clamp(top, bottom),
         ))?;
-        if !resize {
+        if resize {
+            move_player(&app, &panel)?;
+        } else {
             move_player(&app, &panel)?;
             panel.show()?;
             *LAST_CORNER.lock().unwrap() = corner;

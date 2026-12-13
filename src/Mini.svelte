@@ -33,6 +33,7 @@
     next,
     restore,
     dismiss,
+    aspect,
     videoMode = $bindable(true),
   }: {
     v: Video;
@@ -50,6 +51,7 @@
     next?: () => void;
     restore: () => void;
     dismiss: () => void;
+    aspect: number;
     videoMode: boolean;
   } = $props();
 
@@ -105,6 +107,7 @@
         action: "resize",
         corner: pref.miniCorner,
         videoMode: !videoMode,
+        aspect,
       });
       videoMode = !videoMode;
     } catch {
@@ -366,7 +369,7 @@
   section.video-mode {
     padding: 0;
     gap: 0;
-    border-radius: 12px;
+    border-radius: 0;
     overflow: hidden;
   }
 
@@ -378,7 +381,7 @@
     position: relative;
     flex: 1;
     min-height: 0;
-    border-radius: 12px;
+    border-radius: 0;
     overflow: hidden;
   }
 

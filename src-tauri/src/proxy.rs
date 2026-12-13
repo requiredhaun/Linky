@@ -23,6 +23,7 @@ struct Entry {
 
 struct Playlist {
     source: String,
+    referer: Option<String>,
     base: Url,
     body: Arc<str>,
     fetched: Instant,
@@ -57,8 +58,11 @@ impl Proxy {
         let proxy = Self {
             client: Client::builder()
                 .tcp_keepalive(Duration::from_secs(30))
-                .connect_timeout(Duration::from_secs(6))
-                .read_timeout(Duration::from_secs(25))
+                .tcp_nodelay(true)
+                .pool_idle_timeout(Duration::from_secs(60))
+                .pool_max_idle_per_host(12)
+                .connect_timeout(Duration::from_secs(5))
+                .read_timeout(Duration::from_secs(20))
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
                 .build()?,
             base: format!("http://{}", socket.local_addr()?),
@@ -99,33 +103,75 @@ impl Proxy {
         format!("{}/{}", self.base, key)
     }
 
+    /// Fire-and-forget warm-up of an HLS playlist registered on this proxy.
+    /// While `resolve` serializes back to the WebView and hls.js boots up,
+    /// the manifest is already fetched and cached in RAM.
+    pub fn prefetch(&self, proxy_url: &str) {
+        let Some(key) = proxy_url.rsplit('/').next().map(str::to_owned) else {
+            return;
+        };
+        let proxy = self.clone();
+        tokio::spawn(async move {
+            let entry = { proxy.urls.lock().unwrap().get(&key).cloned() };
+            let Some(entry) = entry else {
+                return;
+            };
+            if proxy.cached(&entry.url, &entry.referer).is_some() {
+                return;
+            }
+            let mut req = proxy.client.get(&entry.url);
+            if let Some(ref referer) = entry.referer {
+                req = req.header(header::REFERER, referer);
+            }
+            let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(6), req.send()).await else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
+            }
+            let mime = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let base = resp.url().clone();
+            if mime.contains("mpegurl") || base.path().ends_with(".m3u8") {
+                if let Ok(text) = resp.text().await {
+                    proxy.remember(&entry.url, &entry.referer, &base, &text);
+                }
+            }
+        });
+    }
+
     // Cache the original text, then issue fresh localhost keys on each load.
     // Never serve stale live media playlists or persist signed URLs on disk.
-    fn remember(&self, source: &str, base: &Url, body: &str) {
+    fn remember(&self, source: &str, referer: &Option<String>, base: &Url, body: &str) {
         if body.len() > 2_000_000
             || !(body.contains("#EXT-X-ENDLIST") || body.contains("#EXT-X-STREAM-INF"))
         {
             return;
         }
         let mut cache = self.playlists.lock().unwrap();
-        cache.retain(|p| p.source != source);
-        while cache.len() >= 8 {
+        cache.retain(|p| !(p.source == source && &p.referer == referer));
+        while cache.len() >= 16 {
             cache.pop_front();
         }
         cache.push_back(Playlist {
             source: source.into(),
+            referer: referer.clone(),
             base: base.clone(),
             body: body.into(),
             fetched: Instant::now(),
         });
     }
 
-    fn cached(&self, source: &str) -> Option<(Url, Arc<str>)> {
+    fn cached(&self, source: &str, referer: &Option<String>) -> Option<(Url, Arc<str>)> {
         let mut cache = self.playlists.lock().unwrap();
-        cache.retain(|p| p.fetched.elapsed() < Duration::from_secs(90));
+        cache.retain(|p| p.fetched.elapsed() < Duration::from_secs(120));
         cache
             .iter()
-            .find(|p| p.source == source)
+            .find(|p| p.source == source && &p.referer == referer)
             .map(|p| (p.base.clone(), p.body.clone()))
     }
 
@@ -257,33 +303,34 @@ async fn relay(p: &Proxy, key: String, headers: HeaderMap) -> anyhow::Result<Res
         .get(&key)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Поток закрыт"))?;
-    let reusable = entry.referer.is_none()
-        && !headers.contains_key(header::RANGE)
-        && Url::parse(&entry.url).ok().is_some_and(|url| {
-            url.host_str()
-                .is_some_and(|h| h.ends_with(".rutube.ru") || h.ends_with(".rtbcdn.ru"))
-        });
+    let reusable = !headers.contains_key(header::RANGE);
     if reusable {
-        if let Some((base, text)) = p.cached(&entry.url) {
+        if let Some((base, text)) = p.cached(&entry.url, &entry.referer) {
             return Ok(Response::builder()
                 .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
                 .body(Body::from(p.playlist(&base, &text, &entry.referer)))?);
         }
     }
-    let mut request = p.client.get(&entry.url);
-    if let Some(ref referer) = entry.referer {
-        request = request.header(header::REFERER, referer);
-    }
-    if let Some(range) = headers.get(header::RANGE) {
-        request = request.header(header::RANGE, range);
-    }
+    let build_req = |url: &str| {
+        let mut request = p.client.get(url);
+        if let Some(ref referer) = entry.referer {
+            request = request.header(header::REFERER, referer);
+        }
+        if let Some(range) = headers.get(header::RANGE) {
+            request = request.header(header::RANGE, range);
+        }
+        request
+    };
     let upstream = if let Some(backup) = &entry.backup {
-        match tokio::time::timeout(Duration::from_secs(4), request.send()).await {
+        match tokio::time::timeout(Duration::from_secs(4), build_req(&entry.url).send()).await {
             Ok(Ok(response)) if response.status().is_success() => response,
-            _ => p.client.get(backup).send().await?,
+            _ => build_req(backup).send().await?,
         }
     } else {
-        request.send().await?
+        match build_req(&entry.url).send().await {
+            Ok(resp) => resp,
+            Err(_) => build_req(&entry.url).send().await?,
+        }
     };
     let mut res = Response::builder().status(upstream.status());
     let mime = upstream
@@ -296,7 +343,7 @@ async fn relay(p: &Proxy, key: String, headers: HeaderMap) -> anyhow::Result<Res
         let ok = upstream.status().is_success();
         let text = upstream.text().await?;
         if reusable && ok {
-            p.remember(&entry.url, &base, &text);
+            p.remember(&entry.url, &entry.referer, &base, &text);
         }
         return Ok(res
             .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
@@ -324,13 +371,13 @@ mod tests {
         let proxy = Proxy::start().await.unwrap();
         let base = Url::parse("https://river-1.rutube.ru/video.m3u8").unwrap();
         let live = "#EXTM3U\n#EXTINF:4,\nchunk.ts\n";
-        proxy.remember(base.as_str(), &base, live);
-        assert!(proxy.cached(base.as_str()).is_none());
+        proxy.remember(base.as_str(), &None, &base, live);
+        assert!(proxy.cached(base.as_str(), &None).is_none());
         let vod = format!("{live}#EXT-X-ENDLIST\n");
-        proxy.remember(base.as_str(), &base, &vod);
+        proxy.remember(base.as_str(), &None, &base, &vod);
         let old = proxy.playlist(&base, &vod, &None);
         proxy.reset();
-        let (url, body) = proxy.cached(base.as_str()).unwrap();
+        let (url, body) = proxy.cached(base.as_str(), &None).unwrap();
         assert_ne!(old, proxy.playlist(&url, &body, &None));
     }
 

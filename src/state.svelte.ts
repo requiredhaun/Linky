@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 export const sources = ["YouTube", "Rutube", "VK Видео", "Аниме"];
 export type Video = {
   id: string;
@@ -54,7 +54,7 @@ export type Entry = { video: Video; time: number; position: number };
 export type List = { id: string; title: string; items: Video[] };
 export type CookieMode = "none" | "file" | "browser";
 export type CookieBrowser = "chrome" | "edge" | "firefox";
-export type ToastAction = "update" | "cookies";
+export type ToastAction = "appUpdate" | "update" | "cookies";
 export type Toast = {
   id: string;
   message: string;
@@ -135,6 +135,7 @@ export const defaults = {
   cacheSize: 500,
   days: 0,
   auto: false,
+  autoAppUpdate: true,
   channel: "stable",
   ffmpegPath: "",
   keys: [
@@ -398,6 +399,7 @@ export async function init() {
     trimHistory();
     ui.ready = true;
     if (db.prefs.auto) void update(true);
+    if (db.prefs.autoAppUpdate) void checkAppUpdate(true);
   } catch {
     notify("Не удалось прочитать локальную базу. Перезапустите Linky.", true);
   }
@@ -410,6 +412,61 @@ export function persist(data = $state.snapshot(db)) {
     .catch(() => notify("Не удалось записать изменения на диск", true));
   return pending;
 }
+type DownloadProgress = { bytes: number; total: number; retry: number };
+type UpdatePhase = "idle" | "checking" | "available" | "downloading" | "paused" | "ready" | "installing";
+export const appUpdate = $state({
+  phase: "idle" as UpdatePhase,
+  latest: "",
+  error: "",
+  progress: { bytes: 0, total: 0, retry: 0 } as DownloadProgress,
+});
+
+export async function checkAppUpdate(auto = false) {
+  if (appUpdate.phase !== "idle") return;
+  appUpdate.phase = "checking";
+  appUpdate.error = "";
+  try {
+    const latest = await invoke<string | null>("check_app_update");
+    appUpdate.latest = latest ?? "";
+    appUpdate.phase = latest ? "available" : "idle";
+    if (latest && auto && db.prefs.autoAppUpdate) await downloadAppUpdate();
+    else if (!latest && !auto) notify("Установлена последняя версия Linky");
+  } catch (e) {
+    appUpdate.phase = "idle";
+    appUpdate.error = String(e);
+  }
+}
+
+export async function downloadAppUpdate() {
+  if (!["available", "paused"].includes(appUpdate.phase)) return;
+  appUpdate.phase = "downloading";
+  appUpdate.error = "";
+  const progress = new Channel<DownloadProgress>();
+  progress.onmessage = (data) => { appUpdate.progress = data; };
+  try {
+    const done = await invoke<boolean>("download_app_update", { progress });
+    appUpdate.phase = done ? "ready" : "paused";
+    if (done) notify("Linky v" + appUpdate.latest + " скачан и готов к установке", false, "appUpdate");
+  } catch (e) {
+    appUpdate.phase = "paused";
+    appUpdate.error = String(e);
+    notify("Загрузка Linky прервана. Можно продолжить в настройках.", false, "appUpdate");
+  }
+}
+
+export async function installAppUpdate() {
+  if (appUpdate.phase !== "ready") return;
+  appUpdate.phase = "installing";
+  appUpdate.error = "";
+  try {
+    await persist();
+    await invoke("install_app_update");
+  } catch (e) {
+    appUpdate.error = String(e);
+    appUpdate.phase = "available";
+  }
+}
+
 export async function update(silent = false) {
   try {
     const msg = await invoke<string>("update", { channel: db.prefs.channel });

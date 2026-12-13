@@ -8,7 +8,8 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    time::Duration,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::time::{sleep, timeout};
@@ -300,15 +301,18 @@ fn parse_viewing_order(detail: &Value) -> Vec<SeasonInfo> {
     seasons
 }
 
-pub async fn yani_channel(
-    client: &Client,
-    raw_id: &str,
-    channel_name: &str,
-    dub_filter: &str,
-) -> Result<ChannelPage> {
-    let aid = raw_id.trim().trim_start_matches('y');
-    if aid.is_empty() || !aid.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("Некорректный ID аниме")
+static YANI_CACHE: LazyLock<Mutex<Vec<(String, Instant, Value, Vec<Value>)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static KODIK_ENDPOINTS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn fetch_yani_bundle(client: &Client, aid: &str) -> Result<(Value, Vec<Value>)> {
+    {
+        let mut cache = YANI_CACHE.lock().unwrap();
+        cache.retain(|(_, at, _, _)| at.elapsed() < Duration::from_secs(180));
+        if let Some((_, _, detail, videos)) = cache.iter().find(|(k, _, _, _)| k == aid) {
+            return Ok((detail.clone(), videos.clone()));
+        }
     }
     let (detail_res, videos_res) = tokio::join!(
         client
@@ -323,7 +327,7 @@ pub async fn yani_channel(
             .send()
     );
     let detail_json: Value = detail_res?.error_for_status()?.json().await?;
-    let detail = &detail_json["response"];
+    let detail = detail_json["response"].clone();
     let videos_json: Value = match videos_res {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
         _ => Value::Null,
@@ -332,6 +336,29 @@ pub async fn yani_channel(
         .as_array()
         .cloned()
         .unwrap_or_default();
+    if !videos_arr.is_empty() {
+        let mut cache = YANI_CACHE.lock().unwrap();
+        cache.retain(|(k, _, _, _)| k != aid);
+        while cache.len() >= 24 {
+            cache.remove(0);
+        }
+        cache.push((aid.to_owned(), Instant::now(), detail.clone(), videos_arr.clone()));
+    }
+    Ok((detail, videos_arr))
+}
+
+pub async fn yani_channel(
+    client: &Client,
+    raw_id: &str,
+    channel_name: &str,
+    dub_filter: &str,
+) -> Result<ChannelPage> {
+    let aid = raw_id.trim().trim_start_matches('y');
+    if aid.is_empty() || !aid.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("Некорректный ID аниме")
+    }
+    let (detail, videos_arr) = fetch_yani_bundle(client, aid).await?;
+    let detail = &detail;
 
     let title_main = detail["title"]
         .as_str()
@@ -476,32 +503,14 @@ async fn extract_kodik_hls(
         .or_else(|| grab(r#"\bvideoId\s*=\s*['"]([^'"]+)['"]"#))
         .ok_or_else(|| anyhow!("Нет ID видео Kodik"))?;
 
-    let mut endpoint = "/ftor".to_owned();
-    if let Some(js_path) = grab(r#"(/assets/js/app\.player_single\.[a-f0-9]+\.js)"#) {
-        if let Ok(resp) = client
-            .get(format!("https://{host}{js_path}"))
-            .header("User-Agent", UA)
-            .send()
-            .await
-        {
-            if let Ok(js) = resp.text().await {
-                if let Some(b64) = regex::Regex::new(r#"url:\s*atob\("([^"]+)"\)"#)
-                    .ok()
-                    .and_then(|r| r.captures(&js))
-                    .and_then(|c| c.get(1))
-                    .map(|m| m.as_str())
-                {
-                    if let Ok(bytes) = general_purpose::STANDARD.decode(b64) {
-                        if let Ok(ep) = String::from_utf8(bytes) {
-                            if ep.starts_with('/') {
-                                endpoint = ep;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let js_path = grab(r#"(/assets/js/app\.player_single\.[a-f0-9]+\.js)"#);
+    let ep_cache_key = format!("{host}:{}", js_path.as_deref().unwrap_or(""));
+    let mut endpoint = KODIK_ENDPOINTS
+        .lock()
+        .unwrap()
+        .get(&ep_cache_key)
+        .cloned()
+        .unwrap_or_else(|| "/ftor".to_owned());
 
     let ref_decoded = url_unescape(up["ref"].as_str().unwrap_or(""));
     let form = [
@@ -518,7 +527,9 @@ async fn extract_kodik_hls(
         ("id", &vid),
     ];
 
-    let data: Value = client
+    // Fast path: POST directly to cached endpoint ("/ftor") without downloading the ~1 MB JS bundle.
+    // Only download app.player_single.*.js if the endpoint moved (404/405).
+    let mut post_resp = client
         .post(format!("https://{host}{endpoint}"))
         .header("User-Agent", UA)
         .header("Origin", format!("https://{host}"))
@@ -526,10 +537,50 @@ async fn extract_kodik_hls(
         .header("X-Requested-With", "XMLHttpRequest")
         .form(&form)
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+
+    if matches!(post_resp.status().as_u16(), 404 | 405) {
+        if let Some(ref jsp) = js_path {
+            if let Ok(resp) = client
+                .get(format!("https://{host}{jsp}"))
+                .header("User-Agent", UA)
+                .send()
+                .await
+            {
+                if let Ok(js) = resp.text().await {
+                    if let Some(b64) = regex::Regex::new(r#"url:\s*atob\("([^"]+)"\)"#)
+                        .ok()
+                        .and_then(|r| r.captures(&js))
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str())
+                    {
+                        if let Ok(bytes) = general_purpose::STANDARD.decode(b64) {
+                            if let Ok(ep) = String::from_utf8(bytes) {
+                                if ep.starts_with('/') && ep != endpoint {
+                                    endpoint = ep;
+                                    KODIK_ENDPOINTS
+                                        .lock()
+                                        .unwrap()
+                                        .insert(ep_cache_key.clone(), endpoint.clone());
+                                    post_resp = client
+                                        .post(format!("https://{host}{endpoint}"))
+                                        .header("User-Agent", UA)
+                                        .header("Origin", format!("https://{host}"))
+                                        .header("Referer", &url)
+                                        .header("X-Requested-With", "XMLHttpRequest")
+                                        .form(&form)
+                                        .send()
+                                        .await?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let data: Value = post_resp.error_for_status()?.json().await?;
 
     let links = data["links"]
         .as_object()
@@ -637,25 +688,8 @@ pub async fn yani_resolve(
     let aid = parts.next().unwrap_or_default();
     let wanted_vid = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
 
-    let (detail_res, videos_res) = tokio::join!(
-        client
-            .get(format!("https://api.yani.tv/anime/{aid}"))
-            .header("User-Agent", UA)
-            .header("Accept", "application/json")
-            .send(),
-        client
-            .get(format!("https://api.yani.tv/anime/{aid}/videos"))
-            .header("User-Agent", UA)
-            .header("Accept", "application/json")
-            .send()
-    );
-    let detail_json: Value = detail_res?.error_for_status()?.json().await?;
-    let detail = &detail_json["response"];
-    let videos_json: Value = videos_res?.error_for_status()?.json().await?;
-    let videos_arr = videos_json["response"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let (detail_val, videos_arr) = fetch_yani_bundle(client, aid).await?;
+    let detail = &detail_val;
     if videos_arr.is_empty() {
         bail!("Серии для этого аниме пока недоступны")
     }
@@ -783,6 +817,7 @@ pub async fn yani_resolve(
         }
     }
 
+    proxy.prefetch(&primary_hls);
     Ok(json!({
         "hls": primary_hls,
         "hls_levels": hls_levels,

@@ -440,6 +440,33 @@ async fn extract_range(
     }
     Ok(serde_json::from_slice(&out.stdout)?)
 }
+async fn fetch_aniliberty_release(client: &Client, rid: &str) -> Result<(Value, Vec<SeasonInfo>)> {
+    static AL_CACHE: Mutex<Vec<(String, Instant, Value, Vec<SeasonInfo>)>> = Mutex::new(Vec::new());
+    {
+        let mut cache = AL_CACHE.lock().unwrap();
+        cache.retain(|(_, at, _, _)| at.elapsed() < Duration::from_secs(180));
+        if let Some((_, _, rel, seasons)) = cache.iter().find(|(k, _, _, _)| k == rid) {
+            return Ok((rel.clone(), seasons.clone()));
+        }
+    }
+    let (rel_res, seasons) = tokio::join!(
+        client
+            .get(format!("https://aniliberty.top/api/v1/anime/releases/{rid}"))
+            .send(),
+        fetch_anime_seasons(client, rid)
+    );
+    let rel: Value = rel_res?.error_for_status()?.json().await?;
+    {
+        let mut cache = AL_CACHE.lock().unwrap();
+        cache.retain(|(k, _, _, _)| k != rid);
+        while cache.len() >= 24 {
+            cache.remove(0);
+        }
+        cache.push((rid.to_owned(), Instant::now(), rel.clone(), seasons.clone()));
+    }
+    Ok((rel, seasons))
+}
+
 impl Source<'_> {
     async fn playback_info(&self, id: &str) -> Result<Value> {
         // Only reuse public metadata, never proxy keys (release invalidates those).
@@ -465,7 +492,7 @@ impl Source<'_> {
         if cacheable && public(&info, false, false) && info["is_live"] != true {
             let mut recent = RECENT.lock().unwrap();
             recent.retain(|(k, _, _)| k != &key);
-            if recent.len() >= 4 {
+            if recent.len() >= 12 {
                 recent.remove(0);
             }
             recent.push((key, Instant::now(), info.clone()));
@@ -687,13 +714,7 @@ impl Provider for Source<'_> {
             let mut parts = id.split('_');
             let rid = parts.next().unwrap_or_default();
             let wanted_ord = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let (rel_res, seasons) = tokio::join!(
-                self.client
-                    .get(format!("https://aniliberty.top/api/v1/anime/releases/{rid}"))
-                    .send(),
-                fetch_anime_seasons(self.client, rid)
-            );
-            let rel: Value = rel_res?.error_for_status()?.json().await?;
+            let (rel, seasons) = fetch_aniliberty_release(self.client, rid).await?;
             let title_main = rel["name"]["main"]
                 .as_str()
                 .or(rel["name"]["english"].as_str())
@@ -800,6 +821,7 @@ impl Provider for Source<'_> {
                     }
                 })
                 .collect();
+            p.prefetch(&primary_hls);
             return Ok(json!({
                 "hls": primary_hls,
                 "hls_levels": hls_levels,
@@ -858,8 +880,10 @@ impl Provider for Source<'_> {
                         format!("https://rutube.ru/channel/{author_id}/")
                     }
                 });
+            let hls_url = p.register(stream);
+            p.prefetch(&hls_url);
             return Ok(json!({
-                "hls": p.register(stream),
+                "hls": hls_url,
                 "description": v["description"],
                 "subtitle": captions,
                 "title": v["title"],
@@ -1283,13 +1307,7 @@ impl Source<'_> {
                 if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) {
                     bail!("Не удалось определить аниме-релиз")
                 }
-                let (rel_res, seasons) = tokio::join!(
-                    self.client
-                        .get(format!("https://aniliberty.top/api/v1/anime/releases/{rid}"))
-                        .send(),
-                    fetch_anime_seasons(self.client, &rid)
-                );
-                let rel: Value = rel_res?.error_for_status()?.json().await?;
+                let (rel, seasons) = fetch_aniliberty_release(self.client, &rid).await?;
                 let title_main = rel["name"]["main"]
                     .as_str()
                     .or(rel["name"]["english"].as_str())

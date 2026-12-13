@@ -26,9 +26,13 @@ fn payload() -> Result<(zip::ZipArchive<Cursor<&'static [u8]>>, u64), String> {
 #[tauri::command]
 fn setup_info() -> Result<serde_json::Value, String> {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:\\Users\\Public".into());
+    let dir = std::env::var_os("LINKY_UPDATE_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.join("Linky.exe").is_file())
+        .unwrap_or_else(|| PathBuf::from(base).join("Linky"));
     let (_, bytes) = payload()?;
     Ok(json!({
-        "dir": PathBuf::from(base).join("Linky"),
+        "dir": dir,
         "version": env!("CARGO_PKG_VERSION"),
         "size": bytes.div_ceil(1024 * 1024)
     }))

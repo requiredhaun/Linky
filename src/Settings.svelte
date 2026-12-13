@@ -33,6 +33,10 @@
     ui,
     notify,
     update,
+    appUpdate,
+    checkAppUpdate,
+    downloadAppUpdate,
+    installAppUpdate,
     actions,
     sources,
     trimHistory,
@@ -73,7 +77,7 @@
 
   let size = $state(0);
   let versions = $state({
-    app: "0.4.0",
+    app: "0.4.1",
     ffmpeg: "…",
     yt: "…",
     path: "",
@@ -81,52 +85,8 @@
   });
   let foundBrowsers = $state<string[]>([]);
   let busy = $state(false);
-  let appChecking = $state(false);
-  let appInstalling = $state(false);
-  let appUpdate = $state<{
-    current: string;
-    latest: string;
-    has_update: boolean;
-    url: string;
-    notes: string;
-    asset_url: string;
-    asset_name: string;
-  } | null>(null);
-
-  async function checkAppUpdate() {
-    appChecking = true;
-    try {
-      const info = await invoke<NonNullable<typeof appUpdate>>("check_app_update");
-      appUpdate = info;
-      if (info.has_update) {
-        notify(`Доступно обновление Linky v${info.latest}`);
-      } else {
-        notify(`Установлена последняя версия Linky (${info.current})`);
-      }
-    } catch (e) {
-      notify(String(e) || "Не удалось проверить обновления на GitHub", true);
-    } finally {
-      appChecking = false;
-    }
-  }
-
-  async function installAppUpdate() {
-    if (!appUpdate?.asset_url) {
-      if (appUpdate?.url) void invoke("open_url", { url: appUpdate.url });
-      return;
-    }
-    appInstalling = true;
-    notify("Скачиваем обновление с GitHub…");
-    try {
-      await invoke("install_app_update", {
-        assetUrl: appUpdate.asset_url,
-        assetName: appUpdate.asset_name || "Linky-Setup.exe",
-      });
-    } catch (e) {
-      notify(String(e) || "Не удалось установить обновление", true);
-      appInstalling = false;
-    }
-  }
+  const downloaded = $derived(appUpdate.progress);
+  const percent = $derived(downloaded.total ? Math.floor(downloaded.bytes * 100 / downloaded.total) : 0);
   let importingPlatform = $state<string | null>(null);
   let confirmDialog: HTMLDialogElement;
   let licensesDialog: HTMLDialogElement;
@@ -247,7 +207,7 @@
     ],
     ["zoom", "glow", "dots", "eco", "motion", "newTab", "restore", "closeLast", "dense", "uiLang"],
     ["days", "cacheSize"],
-    ["auto", "channel", "ffmpegPath"],
+    ["auto", "autoAppUpdate", "channel", "ffmpegPath"],
     ["keys"],
     [],
   ];
@@ -1642,7 +1602,7 @@
 
           <label class="setting-row">
             <span class="setting-info">
-              <span class="setting-label">Автообновление при запуске</span>
+              <span class="setting-label">Обновлять yt-dlp при запуске</span>
             </span>
             <input type="checkbox" class="switch" bind:checked={pref.auto} />
           </label>
@@ -1693,41 +1653,63 @@
               <span class="setting-label">Linky Desktop</span>
               <span class="setting-desc">
                 Версия {versions.app} · Windows x64 · GitHub Releases
-                {#if appUpdate?.has_update}
+                {#if appUpdate.latest}
                   · Доступна <strong style="color: var(--mint)">v{appUpdate.latest}</strong>
                 {/if}
               </span>
+              {#if appUpdate.phase === "downloading" || appUpdate.phase === "paused"}
+                <span class="setting-desc">
+                  {#if appUpdate.phase === "paused"}Загрузка приостановлена
+                  {:else if downloaded.retry}Повторное подключение · {downloaded.retry}/4
+                  {:else if !downloaded.total}Подключение к GitHub…
+                  {:else if percent === 100}Проверка файла…
+                  {:else}Загрузка{/if}
+                  {#if downloaded.total}
+                    · {percent}% · {(downloaded.bytes / 1e6).toFixed(1)} из {(downloaded.total / 1e6).toFixed(1)} МБ
+                  {/if}
+                </span>
+                <progress aria-label="Загрузка Linky" max="100" value={percent}></progress>
+              {:else if appUpdate.phase === "ready"}
+                <span class="setting-desc">Файл проверен. При установке Linky закроется.</span>
+              {/if}
+              {#if appUpdate.error}<span class="setting-desc" role="alert">{appUpdate.error}</span>{/if}
             </div>
             <div class="row">
-              {#if appUpdate?.has_update}
-                <button
-                  class="primary"
-                  class:loading={appInstalling}
-                  disabled={appInstalling}
-                  onclick={installAppUpdate}
-                >
-                  <span class="btn-label">
-                    <Download size={15} />
-                    Обновить до v{appUpdate.latest}
-                  </span>
+              {#if appUpdate.phase === "ready" || appUpdate.phase === "installing"}
+                <button class="primary" disabled={appUpdate.phase === "installing"} onclick={installAppUpdate}>
+                  Установить v{appUpdate.latest}
+                </button>
+              {:else if appUpdate.phase === "downloading"}
+                <button onclick={() => invoke("pause_app_update")}>Пауза</button>
+              {:else if appUpdate.latest}
+                <button class="primary" onclick={downloadAppUpdate}>
+                  <Download size={15} />{appUpdate.phase === "paused" ? "Продолжить" : "Скачать"}
+                </button>
+              {:else}
+                <button disabled={appUpdate.phase === "checking"} onclick={() => checkAppUpdate()}>
+                  <RefreshCw size={15} />{appUpdate.phase === "checking" ? "Проверка…" : "Проверить обновления"}
                 </button>
               {/if}
-              <button
-                class:loading={appChecking}
-                disabled={appChecking || appInstalling}
-                onclick={checkAppUpdate}
-              >
-                <span class="btn-label">
-                  <RefreshCw size={15} />
-                  Проверить обновления
-                </span>
-              </button>
               <button onclick={() => openModal(licensesDialog)}>
                 <FileCode2 size={15} />
                 Лицензии
               </button>
             </div>
           </div>
+          <label class="setting-row">
+            <span class="setting-info">
+              <span class="setting-label">Скачивать обновления Linky при запуске</span>
+              <span class="setting-desc">Загрузка идёт в фоне. Вы сами выбираете, когда установить обновление.</span>
+            </span>
+            <input type="checkbox" class="switch" bind:checked={pref.autoAppUpdate}
+              onchange={(e) => {
+                if (e.currentTarget.checked) queueMicrotask(() => {
+                  if (appUpdate.latest) void downloadAppUpdate();
+                  else void checkAppUpdate(true);
+                });
+                else if (appUpdate.phase === "downloading") void invoke("pause_app_update");
+              }} />
+          </label>
         {:else if n === 6}
           <!-- 7. Горячие клавиши -->
           <p class="hint">
@@ -1876,6 +1858,8 @@
 </dialog>
 
 <style>
+  progress { width: min(100%, 340px); height: 6px; margin-top: 6px; accent-color: var(--mint); }
+  .setting-desc[role="alert"] { color: #ffadad; overflow-wrap: anywhere; }
   .settings-head {
     margin-bottom: 32px;
   }

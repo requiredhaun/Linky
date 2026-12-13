@@ -7,6 +7,12 @@ src-tauri/gen/
 installer/target/
 installer/gen/
 installer/payload.zip
+mobile/.gradle/
+mobile/build/
+mobile/app/build/
+mobile/local.properties
+mobile/*.jks
 *.exe
+*.apk
 *.dll
 *.log

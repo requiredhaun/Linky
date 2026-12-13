@@ -165,6 +165,20 @@
   let sttSession = 0;
   let lastSttModel = "";
   let miniVideo = $state(true);
+  let aspect = $state(16 / 9);
+  export function videoAspect() {
+    return useVkFallback ? 16 / 9 : aspect;
+  }
+  function readAspect() {
+    if (!video?.videoWidth || !video.videoHeight) return;
+    const next = video.videoWidth / video.videoHeight;
+    if (Math.abs(next / aspect - 1) < 0.002) return;
+    aspect = next;
+    if (miniActive && miniVideo) {
+      void invoke("mini_window", { action: "aspect", aspect, corner: pref.miniCorner })
+        .catch(() => notify("Не удалось изменить размер мини-плеера", true));
+    }
+  }
   let loadId = 0;
   let mountId = 0;
   let pauseRequested = false;
@@ -754,26 +768,41 @@
     audio?.pause();
   }
 
+  let HlsCtor: typeof Hls | null = null;
+  async function loadHlsLib() {
+    if (!HlsCtor) {
+      HlsCtor = (await import("hls.js")).default;
+    }
+    return HlsCtor;
+  }
+
   async function mountHls(hlsUrl: string, seekStart: number) {
     const currentMount = ++mountId;
-    const { default: H } = await import("hls.js");
+    const H = await loadHlsLib();
     if (disposed || !video || currentMount !== mountId) return;
     hls?.destroy();
     hls = new H({
-      // Keep headroom for slow segments, but bound memory on low-bitrate video.
-      maxBufferLength: 45,
+      // Fast first-frame startup + resilient buffering on all platforms
+      enableWorker: true,
+      startFragPrefetch: true,
+      maxBufferLength: 35,
       maxMaxBufferLength: 90,
-      backBufferLength: 20,
+      backBufferLength: 30,
+      maxBufferHole: 0.5,
       capLevelToPlayerSize: quality === "Авто",
       capLevelOnFPSDrop: true,
       testBandwidth: false,
       startLevel: quality === "Авто" ? -1 : undefined,
-      abrEwmaDefaultEstimate: 850_000,
+      abrEwmaDefaultEstimate: 3_500_000,
+      fragLoadingMaxRetry: 4,
+      fragLoadingRetryDelay: 450,
+      manifestLoadingMaxRetry: 3,
       startPosition: seekStart > 0 ? seekStart : -1,
     });
     activeStream = { hls: hlsUrl };
     split = false;
     audio?.removeAttribute("src");
+    hls.on(H.Events.LEVEL_SWITCHED, () => readAspect());
     hls.on(H.Events.MANIFEST_PARSED, (_, info) => {
       if (!data.hls_levels?.length) {
         heights = [
@@ -865,7 +894,7 @@
     mountId++;
     sttSession++;
     // Parse the local HLS library while the provider resolves the stream.
-    void import("hls.js").catch(() => {});
+    void loadHlsLib().catch(() => {});
     loading = true;
     error = "";
     useVkFallback = false;
@@ -963,6 +992,7 @@
   }
 
   function ready() {
+    readAspect();
     loading = false;
     duration = Number.isFinite(video.duration) ? video.duration : v.duration;
     if (!hls && start > 0 && start < duration - 4) video.currentTime = start;
@@ -1236,13 +1266,19 @@
       role="group"
       onpointermove={onFramePointerMove}
       onpointerleave={onFramePointerLeave}
+      style:--aspect={aspect}
       style:--caption={pref.subSize + "px"}
     >
+      {#if isFull && v.thumbnail}
+        <img class="screen-backdrop" src={v.thumbnail} alt="" />
+      {/if}
       <video
         bind:this={video}
         crossorigin="anonymous"
         poster={v.thumbnail}
         onloadedmetadata={ready}
+        onloadeddata={readAspect}
+        onresize={readAspect}
         ontimeupdate={progress}
         onwaiting={() => audio?.pause()}
         onplay={() => {
@@ -1551,7 +1587,7 @@
   {/if}
 
   {#if miniActive}
-    <Mini {v} {liked} {muted} {duration} {time} {restore} {dismiss}
+    <Mini {v} aspect={videoAspect()} {liked} {muted} {duration} {time} {restore} {dismiss}
       bind:videoMode={miniVideo}
       paused={ui.playerPaused} {error} fallback={useVkFallback}
       toggle={() => shortcut(6)} mute={() => shortcut(8)}
@@ -1944,11 +1980,16 @@
     width: 100%; height: 100%; max-height: none;
     aspect-ratio: auto; border-radius: 0;
   }
+  .mini .frame video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
   .mini .frame > :global(*:not(video, .message)) { display: none; }
   .mini .frame .message { font-size: 12px; }
   .mini :global(.vk) {
     position: absolute;
-    inset: 34px 7px 54px;
+    inset: 0;
     aspect-ratio: auto;
     max-height: none;
   }
@@ -1996,14 +2037,30 @@
     background: #000000;
     border-radius: 10px;
     overflow: hidden;
-    aspect-ratio: 16 / 9;
+    container-type: inline-size;
+    width: min(100%, calc(70vh * var(--aspect)));
+    aspect-ratio: var(--aspect);
     max-height: 70vh;
     margin: 0 auto;
     display: grid;
     place-items: center;
   }
 
+  .frame:not(:fullscreen) video { object-fit: cover; }
+
+  .screen-backdrop {
+    position: absolute;
+    inset: -10%;
+    width: 120%;
+    height: 120%;
+    object-fit: cover;
+    filter: blur(40px) brightness(0.35);
+    pointer-events: none;
+  }
+
   .frame:fullscreen {
+    width: 100%;
+    height: 100%;
     border-radius: 0;
     max-height: 100vh;
   }
@@ -2158,6 +2215,20 @@
 
   .controls-row {
     gap: 6px;
+  }
+
+  @container (max-width: 650px) {
+    .bar { padding: 28px 8px 8px; }
+    .controls-row { gap: 4px; flex-wrap: wrap; justify-content: center; }
+    .controls-row .icon { width: 30px; height: 30px; }
+    .controls-row select { height: 30px; padding: 0 4px; font-size: 12px; }
+    .controls-row .vol-slider { width: 52px; }
+    .controls-row .time-readout { margin: 0; font-size: 11px; }
+    .frame:not(.hidden) .caption:not(.upper) { bottom: 115px; }
+  }
+
+  @container (max-width: 460px) {
+    .controls-row .spacer { flex-basis: 100%; height: 0; }
   }
 
   .vol-slider {

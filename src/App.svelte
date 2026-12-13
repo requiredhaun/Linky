@@ -136,6 +136,7 @@
   let player = $state<{
     shortcut: (n: number) => void;
     leaveAndPause: () => void;
+    videoAspect: () => number;
   }>();
   let miniDismissed = false;
 
@@ -744,6 +745,7 @@
       await invoke("mini_window", {
         action: miniDismissed ? "hide" : action,
         corner: pref.miniCorner,
+        aspect: player?.videoAspect(),
       });
     } catch (e) {
       compact = !opening;
@@ -1662,6 +1664,11 @@
               void update();
             }}>Обновить yt-dlp</button
           >
+        {:else if t.action === "appUpdate"}
+          <button onclick={() => {
+            dismissToast(t.id);
+            openSettingsSection(5);
+          }}>Обновления</button>
         {:else if t.action === "cookies"}
           <button
             onclick={() => {
