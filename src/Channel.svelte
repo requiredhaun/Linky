@@ -8,7 +8,6 @@
     Play,
     Search,
     X,
-    KeyRound,
     ChevronDown,
     Mic,
   } from "@lucide/svelte";
@@ -33,16 +32,15 @@
     channel,
     open,
     add,
-    openAccounts,
   }: {
     channel: ChannelRef;
     open: (v: Video, tab?: boolean) => void;
     add: (v: Video) => void;
-    openAccounts: () => void;
   } = $props();
 
   let info = $state<ChannelData | null>(null);
-  let items = $state<Video[]>([]);
+  let items = $state.raw<Video[]>([]);
+  let shown = $state(36);
   let pageNum = $state(1);
   let tab = $state("videos");
   let loading = $state(true);
@@ -71,30 +69,17 @@
   const activeDub = $derived(info?.active_dub || "");
 
   const resumeItem = $derived.by(() => {
-    if (!items.length) return null;
-    for (const h of db.history) {
-      const found = items.find((v) => key(v) === key(h.video));
-      if (found) return found;
+    if (!items.length || !db.prefs.remember) return null;
+    const indexes = new Map(items.map((item, index) => [key(item), index]));
+    for (const entry of db.history) {
+      const i = indexes.get(key(entry.video));
+      if (i === undefined) continue;
+      const complete = !entry.position || (entry.video.duration && entry.position >= entry.video.duration - 5);
+      return items[complete ? i + 1 : i] ?? null;
     }
     return null;
   });
 
-  const tabs = $derived.by(() => {
-    if (resolvedRef.platform === "YouTube") {
-      return [
-        { id: "videos", label: "Видео" },
-        { id: "streams", label: "Эфиры" },
-        { id: "shorts", label: "Shorts" },
-      ];
-    }
-    if (resolvedRef.platform === "Rutube") {
-      return [
-        { id: "videos", label: "Свежие" },
-        { id: "popular", label: "Популярные" },
-      ];
-    }
-    return [];
-  });
 
   const visibleItems = $derived.by(() => {
     const q = filterText.trim().toLowerCase();
@@ -170,6 +155,7 @@
     const activeTab = tab;
 
     if (p === 1) {
+      shown = 36;
       loading = true;
       error = "";
     } else {
@@ -217,13 +203,6 @@
     }
   }
 
-  function switchTab(nextTab: string) {
-    if (tab === nextTab) return;
-    tab = nextTab;
-    items = [];
-    void loadPage(1);
-  }
-
   function switchSeason(s: SeasonInfo) {
     if (s.id === activeSeasonId && !loading) return;
     activeSeasonId = s.id;
@@ -262,9 +241,14 @@
   });
 
   onMount(() => {
+    // Prepare the local player without touching any stream until the user presses Play.
+    const warm = window.setTimeout(() => {
+      void Promise.all([import("./Player.svelte"), import("hls.js")]).catch(() => {});
+    }, 350);
     activeSeasonId = channel.id || "";
     void loadPage(1);
     return () => {
+      clearTimeout(warm);
       runId++;
     };
   });
@@ -337,9 +321,9 @@
           <span
             >{formatCount(
               info.subscribers,
-              isAnime ? "в избранном" : "подписчик",
-              isAnime ? "в избранном" : "подписчика",
-              isAnime ? "в избранном" : "подписчиков",
+              resolvedRef.id.startsWith("y") ? "просмотр" : "в избранном",
+              resolvedRef.id.startsWith("y") ? "просмотра" : "в избранном",
+              resolvedRef.id.startsWith("y") ? "просмотров" : "в избранном",
             )}</span
           >
         {/if}
@@ -449,19 +433,7 @@
   {/if}
 
   <div class="channel-toolbar">
-    {#if tabs.length}
-      <div class="segmented" role="tablist" aria-label="Раздел канала">
-        {#each tabs as t}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === t.id}
-            class:selected={tab === t.id}
-            onclick={() => switchTab(t.id)}>{t.label}</button
-          >
-        {/each}
-      </div>
-    {:else if isAnime}
+    {#if isAnime}
       <div class="block-label inline">
         Выбор серии {#if items.length}· {items.length}{/if}
       </div>
@@ -514,12 +486,6 @@
     <div class="notice-bar">
       <span>{error}</span>
       <div class="row">
-        {#if error.includes("cookies") || error.includes("Аккаунты") || error.includes("вход")}
-          <button onclick={openAccounts}>
-            <KeyRound size={14} />
-            Настроить cookies
-          </button>
-        {/if}
         <button class="primary" onclick={() => loadPage(1, true)}
           >Повторить</button
         >
@@ -544,14 +510,20 @@
     </div>
   {:else if visibleItems.length}
     <div class="grid">
-      {#each visibleItems as v, i (key(v))}
+      {#each visibleItems.slice(0, shown) as v, i (key(v))}
         <div>
           <Card {v} index={i} {open} {add} />
         </div>
       {/each}
     </div>
 
-    {#if info?.has_more && !filterText.trim()}
+    {#if shown < visibleItems.length}
+      <div class="more-wrap">
+        <button class="load-more" onclick={() => shown += 36}>
+          Ещё серии · {shown} из {visibleItems.length}
+        </button>
+      </div>
+    {:else if info?.has_more && !filterText.trim()}
       <div class="more-wrap" bind:this={moreSentinel}>
         <button
           class="load-more"
@@ -867,35 +839,6 @@
     gap: 16px;
     flex-wrap: wrap;
     margin-bottom: 18px;
-  }
-
-  .segmented {
-    display: inline-flex;
-    align-items: center;
-    background: var(--panel);
-    padding: 3px;
-    border-radius: 9px;
-    gap: 2px;
-  }
-
-  .segmented button {
-    height: 30px;
-    padding: 0 12px;
-    font-size: 13px;
-    font-weight: 600;
-    border-radius: 7px;
-    background: transparent;
-    color: var(--dim);
-  }
-
-  .segmented button:hover:not(:disabled) {
-    background: var(--pop);
-    color: var(--text);
-  }
-
-  .segmented button.selected {
-    background: var(--control);
-    color: var(--mint);
   }
 
   .channel-search {

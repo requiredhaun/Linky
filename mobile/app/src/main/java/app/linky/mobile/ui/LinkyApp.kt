@@ -57,16 +57,19 @@ data class TabSession(
 @Stable
 class LinkyState(context: Context) {
     private val db = LinkyDatabase(context.applicationContext)
-
+    init { db.preserveLibrary() }
     var prefs by mutableStateOf(db.loadPrefs())
         private set
-    var history by mutableStateOf(db.loadHistory())
+    var history by mutableStateOf(db.loadHistory().filter { it.video.platform == "Аниме" })
         private set
-    var likes by mutableStateOf(db.loadLikes())
+    var likes by mutableStateOf(db.loadLikes().filter { it.platform == "Аниме" })
         private set
-    var playlists by mutableStateOf(db.loadPlaylists())
+    var playlists by mutableStateOf(db.loadPlaylists().mapNotNull { list ->
+        val anime = list.items.filter { it.platform == "Аниме" }
+        if (anime.isEmpty() && list.items.isNotEmpty()) null else list.copy(items = anime)
+    })
         private set
-    var channels by mutableStateOf(db.loadChannels())
+    var channels by mutableStateOf(db.loadChannels().filter { it.platform == "Аниме" })
         private set
     var searchHistory by mutableStateOf(db.loadSearchHistory())
         private set
@@ -88,6 +91,10 @@ class LinkyState(context: Context) {
         get() = activeTab.current
 
     fun navigate(route: NavRoute) {
+        if (route is NavRoute.Watch && route.video.id.endsWith("_0")) {
+            navigate(NavRoute.Channel(ChannelRef.fromVideo(route.video)))
+            return
+        }
         tabs = tabs.map { t ->
             if (t.id == activeTabId) {
                 val top = t.backStack.lastOrNull()
@@ -301,7 +308,8 @@ fun LinkyApp(
     // Open incoming shared/deep-linked video automatically
     LaunchedEffect(pendingDeepLink) {
         if (pendingDeepLink != null) {
-            state.navigate(NavRoute.Watch(pendingDeepLink))
+            if (pendingDeepLink.id.endsWith("_0")) state.navigate(NavRoute.Channel(ChannelRef.fromVideo(pendingDeepLink)))
+            else state.navigate(NavRoute.Watch(pendingDeepLink))
             onDeepLinkConsumed()
         }
     }
@@ -309,6 +317,7 @@ fun LinkyApp(
     // Silent GitHub release check on startup
     LaunchedEffect(Unit) {
         if (state.prefs.autoAppUpdate) {
+            delay(15000)
             runCatching { AppUpdateManager.checkLatest() }.onSuccess { info ->
                 if (info.hasUpdate) {
                     state.notify("Доступно обновление Linky v${info.latest} (см. Настройки → Обновления)")

@@ -4,7 +4,6 @@
   import {
     Play,
     Search,
-    KeyRound,
     SlidersHorizontal,
     HardDrive,
     Cpu,
@@ -32,7 +31,6 @@
     defaults,
     ui,
     notify,
-    update,
     appUpdate,
     checkAppUpdate,
     downloadAppUpdate,
@@ -41,16 +39,15 @@
     sources,
     trimHistory,
     clearSearchCache,
-    type CookieBrowser,
-    type CookieMode,
+    type Video,
   } from "./state.svelte";
+  import { clearCatalog } from "./catalog";
   import { combo } from "./keys";
   import logo from "../Linky.png";
 
   const sections = [
     { title: "Воспроизведение", icon: Play },
-    { title: "Поиск и платформы", icon: Search },
-    { title: "Аккаунты и cookies", icon: KeyRound },
+    { title: "Поиск", icon: Search },
     { title: "Интерфейс", icon: SlidersHorizontal },
     { title: "Хранилище и данные", icon: HardDrive },
     { title: "Компоненты и обновления", icon: Cpu },
@@ -58,36 +55,18 @@
     { title: "О программе", icon: Info },
   ] as const;
 
-  const cats = {
-    sponsor: "Спонсорская интеграция",
-    selfpromo: "Самореклама",
-    intro: "Интро",
-    outro: "Аутро",
-    interaction: "Напоминание подписаться",
-  };
-
-  const browsers: { id: CookieBrowser; label: string }[] = [
-    { id: "chrome", label: "Chrome" },
-    { id: "edge", label: "Edge" },
-    { id: "firefox", label: "Firefox" },
-  ];
-
   const pref = $derived(db.prefs);
   const n = $derived(Math.min(Math.max(ui.section, 0), sections.length - 1));
 
   let size = $state(0);
   let versions = $state({
-    app: "0.4.1",
+    app: "0.5.2",
     ffmpeg: "…",
-    yt: "…",
     path: "",
     customFfmpeg: false,
   });
-  let foundBrowsers = $state<string[]>([]);
-  let busy = $state(false);
   const downloaded = $derived(appUpdate.progress);
   const percent = $derived(downloaded.total ? Math.floor(downloaded.bytes * 100 / downloaded.total) : 0);
-  let importingPlatform = $state<string | null>(null);
   let confirmDialog: HTMLDialogElement;
   let licensesDialog: HTMLDialogElement;
   let lastOpener: HTMLElement | null = null;
@@ -111,11 +90,12 @@
   }
 
   async function cache(clear = false) {
+    if (clear) { clearCatalog(); clearSearchCache(); }
     try {
       size = await invoke<number>("cache", {
         limit: clear ? 0 : limitBytes(),
       });
-      if (clear) notify("Кэш превью очищен");
+      if (clear) notify("Кэш каталога и превью очищен");
     } catch {
       notify("Ошибка кэша", true);
     }
@@ -135,7 +115,7 @@
   }
 
   $effect(() => {
-    if (n === 4) void cache();
+    if (n === 3) void cache();
   });
 
   $effect(() => {
@@ -147,9 +127,6 @@
   onMount(() => {
     detectCodecs();
     void refresh();
-    void invoke<string[]>("cookie_browsers")
-      .then((list) => (foundBrowsers = list))
-      .catch(() => {});
     requestAnimationFrame(updateNavIndicator);
   });
 
@@ -196,18 +173,10 @@
       "mode",
       "sponsorTypes",
     ],
-    ["enabled", "mix", "first", "limit", "region", "lang", "safe", "record", "suggest"],
-    [
-      "ytCookieMode",
-      "ytCookieBrowser",
-      "ytCookieFile",
-      "vkCookieMode",
-      "vkCookieBrowser",
-      "vkCookieFile",
-    ],
+    ["limit", "record", "suggest"],
     ["zoom", "glow", "dots", "eco", "motion", "newTab", "restore", "closeLast", "dense", "uiLang"],
     ["days", "cacheSize"],
-    ["auto", "autoAppUpdate", "channel", "ffmpegPath"],
+    ["autoAppUpdate", "ffmpegPath"],
     ["keys"],
     [],
   ];
@@ -217,14 +186,7 @@
     for (const k of sectionKeys[n]) {
       Object.assign(pref, { [k]: values[k] });
     }
-    if (n === 2) {
-      await Promise.all([
-        invoke("cookie_clear", { platform: "YouTube" }).catch(() => {}),
-        invoke("cookie_clear", { platform: "VK Видео" }).catch(() => {}),
-      ]);
-      clearSearchCache();
-    }
-    if (n === 5) void refresh();
+    if (n === 4) void refresh();
     notify("Настройки раздела сброшены");
   }
 
@@ -243,69 +205,6 @@
       return;
     }
     pref.keys[i] = value;
-  }
-
-  async function importCookieFile(platform: "YouTube" | "VK Видео") {
-    importingPlatform = platform;
-    try {
-      const fileName = await invoke<string | null>("cookie_import", {
-        platform,
-      });
-      if (!fileName) return;
-      if (platform === "YouTube") {
-        pref.ytCookieMode = "file";
-        pref.ytCookieFile = fileName;
-      } else {
-        pref.vkCookieMode = "file";
-        pref.vkCookieFile = fileName;
-      }
-      clearSearchCache();
-      notify(`Cookies для ${platform} подключены`);
-    } catch (e) {
-      notify(String(e) || "Не удалось импортировать cookies.txt", true);
-    } finally {
-      importingPlatform = null;
-    }
-  }
-
-  function setBrowserMode(
-    platform: "YouTube" | "VK Видео",
-    browser: CookieBrowser,
-  ) {
-    if (platform === "YouTube") {
-      pref.ytCookieMode = "browser";
-      pref.ytCookieBrowser = browser;
-    } else {
-      pref.vkCookieMode = "browser";
-      pref.vkCookieBrowser = browser;
-    }
-    clearSearchCache();
-    const label = browsers.find((b) => b.id === browser)?.label ?? browser;
-    notify(`${platform}: чтение cookies из ${label}`);
-  }
-
-  async function disconnectCookies(platform: "YouTube" | "VK Видео") {
-    try {
-      await invoke("cookie_clear", { platform });
-    } catch {}
-    if (platform === "YouTube") {
-      pref.ytCookieMode = "none";
-      pref.ytCookieFile = "";
-    } else {
-      pref.vkCookieMode = "none";
-      pref.vkCookieFile = "";
-    }
-    clearSearchCache();
-    notify(`Cookies для ${platform} отключены`);
-  }
-
-  async function openVkLogin() {
-    try {
-      await invoke("vk_login");
-      notify("Открыто окно входа VK Видео");
-    } catch {
-      notify("Не удалось открыть окно входа VK", true);
-    }
   }
 
   async function chooseFfmpeg() {
@@ -330,10 +229,6 @@
     try {
       const safePrefs = {
         ...$state.snapshot(pref),
-        ytCookieMode: "none",
-        ytCookieFile: "",
-        vkCookieMode: "none",
-        vkCookieFile: "",
       };
       const data = await invoke<any>("file_action", {
         action,
@@ -350,6 +245,10 @@
       if (!data) return;
       if (action === "move") ui.path = data.path;
       if (action === "import") {
+        if (Array.isArray(data.likes)) data.likes = data.likes.filter((v:Video) => v?.platform === "Аниме");
+        for (const list of data.lists ?? []) {
+          if (Array.isArray(list.items)) list.items = list.items.filter((v:Video) => v?.platform === "Аниме");
+        }
         const valid = (v: any) =>
           v &&
           typeof v.id === "string" &&
@@ -374,12 +273,7 @@
         )
           throw Error();
         const settings = structuredClone(defaults);
-        const privateKeys = new Set([
-          "ytCookieMode",
-          "ytCookieFile",
-          "vkCookieMode",
-          "vkCookieFile",
-        ]);
+        const privateKeys = new Set(["first","enabled"]);
         for (const [k, defaultValue] of Object.entries(defaults)) {
           if (privateKeys.has(k)) continue;
           const value = data.prefs?.[k];
@@ -392,14 +286,6 @@
             throw Error();
           Object.assign(settings, { [k]: value });
         }
-        // Keep current local cookies active on import
-        settings.ytCookieMode = pref.ytCookieMode;
-        settings.ytCookieFile = pref.ytCookieFile;
-        settings.ytCookieBrowser = pref.ytCookieBrowser;
-        settings.vkCookieMode = pref.vkCookieMode;
-        settings.vkCookieFile = pref.vkCookieFile;
-        settings.vkCookieBrowser = pref.vkCookieBrowser;
-
         if (
           !settings.enabled.length ||
           !settings.enabled.every((s) => sources.includes(s)) ||
@@ -428,11 +314,9 @@
   }
 
   async function wipe() {
-    await Promise.all([
-      invoke("cookie_clear", { platform: "YouTube" }).catch(() => {}),
-      invoke("cookie_clear", { platform: "VK Видео" }).catch(() => {}),
-    ]);
+    try { await invoke("clear_archive"); } catch { notify("Не удалось сбросить архив библиотеки", true); return; }
     db.prefs = structuredClone(defaults);
+    clearCatalog();
     db.queries = [];
     db.lists = [];
     db.likes = [];
@@ -446,28 +330,11 @@
     notify("Все данные сброшены");
   }
 
-  function browserLabel(b: CookieBrowser) {
-    return browsers.find((item) => item.id === b)?.label ?? b;
-  }
-
-  function cookieStatusText(
-    mode: CookieMode,
-    fileName: string,
-    browser: CookieBrowser,
-  ) {
-    if (mode === "file")
-      return `Подключено · ${fileName || "cookies.txt"}`;
-    if (mode === "browser")
-      return `Подключено · ${browserLabel(browser)}`;
-    return "Не подключено";
-  }
-
   function copyDiagnostics() {
     const info = [
       `Linky ${versions.app}`,
       `OS: Windows x64 (WebView2)`,
       `Codecs: H.264=${codecSupport.h264 ? "yes" : "no"}, VP9=${codecSupport.vp9 ? "yes" : "no"}, AV1=${codecSupport.av1 ? "yes" : "no"}`,
-      `yt-dlp: ${versions.yt} (${pref.channel})`,
       `ffmpeg: ${versions.ffmpeg}`,
       `ffmpeg path: ${versions.path}`,
       `data path: ${ui.path}`,
@@ -499,9 +366,6 @@
       >
         <item.icon size={17} />
         <span>{item.title}</span>
-        {#if i === 2 && (pref.ytCookieMode !== "none" || pref.vkCookieMode !== "none")}
-          <i class="status-dot on" title="Подключено"></i>
-        {/if}
       </button>
     {/each}
   </nav>
@@ -511,7 +375,7 @@
       <div class="section-body">
         <div class="section-header">
           <h2>{sections[n].title}</h2>
-          {#if n < 7}
+          {#if n < 6}
             <button class="ghost" onclick={resetSection}>
               <RotateCcw size={15} />
               Сбросить раздел
@@ -750,14 +614,12 @@
             </div>
           </div>
 
-          <div class="group-title">SponsorBlock (YouTube)</div>
+          <div class="group-title">Серии</div>
 
           <label class="setting-row">
             <span class="setting-info">
-              <span class="setting-label">Включить SponsorBlock</span>
-              <span class="setting-desc"
-                >Пропуск рекламных интеграций и неинформативных сегментов</span
-              >
+              <span class="setting-label">Пропускать опенинги и эндинги</span>
+              <span class="setting-desc">Если у серии есть временные метки</span>
             </span>
             <input
               type="checkbox"
@@ -785,19 +647,6 @@
               </div>
             </div>
 
-            <div class="sub-group">
-              {#each Object.entries(cats) as [id, text]}
-                <label class="setting-row compact">
-                  <span class="setting-label">{text}</span>
-                  <input
-                    type="checkbox"
-                    class="switch"
-                    value={id}
-                    bind:group={db.prefs.sponsorTypes}
-                  />
-                </label>
-              {/each}
-            </div>
           {/if}
 
           <div class="group-title">Мини-плеер</div>
@@ -875,112 +724,10 @@
             </div>
           </div>
         {:else if n === 1}
-          <!-- 2. Поиск и платформы -->
-          <div class="group-title">Включённые источники</div>
-          {#each sources as s}
-            <label class="setting-row">
-              <span class="setting-info">
-                <span class="setting-label">{s}</span>
-              </span>
-              <input
-                type="checkbox"
-                class="switch"
-                checked={pref.enabled.includes(s)}
-                disabled={pref.enabled.length === 1 && pref.enabled[0] === s}
-                onchange={(e) => {
-                  pref.enabled = e.currentTarget.checked
-                    ? [...pref.enabled, s]
-                    : pref.enabled.filter((i) => i !== s);
-                }}
-              />
-            </label>
-          {/each}
-
-          <div class="group-title">Выдача и фильтры</div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-label">Порядок смешивания результатов</span>
-            </div>
-            <div class="segmented" role="radiogroup">
-              {#each ["По релевантности", "Чередовать", "Сначала выбранная"] as m}
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={pref.mix === m}
-                  class:selected={pref.mix === m}
-                  onclick={() => (pref.mix = m)}>{m}</button
-                >
-              {/each}
-            </div>
-          </div>
-
-          {#if pref.mix === "Сначала выбранная"}
-            <div class="setting-row">
-              <div class="setting-info">
-                <span class="setting-label">Приоритетная платформа</span>
-              </div>
-              <select bind:value={pref.first}>
-                {#each sources as s}
-                  <option value={s}>{s}</option>
-                {/each}
-              </select>
-            </div>
-          {/if}
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-label">Результатов на платформу</span>
-            </div>
-            <div class="segmented" role="radiogroup">
-              {#each [10, 20, 30] as lim}
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={pref.limit === lim}
-                  class:selected={pref.limit === lim}
-                  onclick={() => (pref.limit = lim)}>{lim}</button
-                >
-              {/each}
-            </div>
-          </div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-label">Регион поиска</span>
-            </div>
-            <select bind:value={pref.region}>
-              <option value="RU">Россия (RU)</option>
-              <option value="BY">Беларусь (BY)</option>
-              <option value="KZ">Казахстан (KZ)</option>
-            </select>
-          </div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-label">Язык поиска</span>
-            </div>
-            <select bind:value={pref.lang}>
-              <option value="ru">Русский (ru)</option>
-              <option value="en">English (en)</option>
-            </select>
-          </div>
-
           <label class="setting-row">
-            <span class="setting-info">
-              <span class="setting-label">Безопасный поиск</span>
-              <span class="setting-desc"
-                >Скрывать материалы с возрастными ограничениями в выдаче</span
-              >
-            </span>
-            <input
-              type="checkbox"
-              class="switch"
-              bind:checked={pref.safe}
-              onchange={() => clearSearchCache()}
-            />
+            <span class="setting-label">Тайтлов на страницу поиска</span>
+            <select bind:value={pref.limit}>{#each [10,20,30,40] as count}<option value={count}>{count}</option>{/each}</select>
           </label>
-
           <div class="group-title">История и подсказки</div>
 
           <label class="setting-row">
@@ -1023,285 +770,6 @@
             </button>
           </div>
         {:else if n === 2}
-          <!-- 3. Аккаунты и cookies -->
-          <div class="callout">
-            <ShieldCheck size={20} />
-            <div>
-              <strong>Зачем подключать cookies?</strong>
-              <p>
-                Позволяет открывать видео с возрастными ограничениями, закрытые
-                ролики по ссылке и снижает количество проверок со стороны
-                платформ. Cookies хранятся исключительно локально на этом
-                устройстве и никогда не записываются в логи.
-              </p>
-            </div>
-          </div>
-
-          <!-- YouTube -->
-          <div class="account-block">
-            <div class="account-head">
-              <div>
-                <h3>YouTube</h3>
-                <div
-                  class="status-pill"
-                  class:connected={pref.ytCookieMode !== "none"}
-                >
-                  <i
-                    class="status-dot"
-                    class:on={pref.ytCookieMode !== "none"}
-                  ></i>
-                  {cookieStatusText(
-                    pref.ytCookieMode,
-                    pref.ytCookieFile,
-                    pref.ytCookieBrowser,
-                  )}
-                </div>
-              </div>
-              {#if pref.ytCookieMode !== "none"}
-                <button
-                  class="danger-ghost"
-                  onclick={() => disconnectCookies("YouTube")}
-                >
-                  <Unplug size={15} />
-                  Отключить
-                </button>
-              {/if}
-            </div>
-
-            <div class="account-controls">
-              <div class="setting-row compact">
-                <span class="setting-label">Способ подключения</span>
-                <div class="segmented" role="radiogroup" aria-label="Способ YouTube">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={pref.ytCookieMode === "file"}
-                    class:selected={pref.ytCookieMode === "file"}
-                    onclick={() => importCookieFile("YouTube")}
-                    disabled={importingPlatform === "YouTube"}
-                  >
-                    <FileUp size={14} />
-                    cookies.txt
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={pref.ytCookieMode === "browser"}
-                    class:selected={pref.ytCookieMode === "browser"}
-                    onclick={() =>
-                      setBrowserMode("YouTube", pref.ytCookieBrowser)}
-                  >
-                    <Globe size={14} />
-                    Из браузера
-                  </button>
-                </div>
-              </div>
-
-              {#if pref.ytCookieMode === "file"}
-                <div class="setting-row compact">
-                  <div class="setting-info">
-                    <span class="setting-label">Файл Netscape cookies.txt</span>
-                    <span class="setting-desc"
-                      >{pref.ytCookieFile || "Локальная копия подключена"}</span
-                    >
-                  </div>
-                  <button
-                    class:loading={importingPlatform === "YouTube"}
-                    disabled={importingPlatform === "YouTube"}
-                    onclick={() => importCookieFile("YouTube")}
-                  >
-                    <span class="btn-label">Заменить файл</span>
-                  </button>
-                </div>
-              {:else if pref.ytCookieMode === "browser"}
-                <div class="setting-row compact">
-                  <div class="setting-info">
-                    <span class="setting-label">Установленный браузер</span>
-                    <span class="setting-desc"
-                      >При ошибке блокировки в Chrome/Edge закройте браузер или
-                      используйте cookies.txt</span
-                    >
-                  </div>
-                  <div class="segmented" role="radiogroup" aria-label="Браузер YouTube">
-                    {#each browsers as b}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={pref.ytCookieBrowser === b.id}
-                        class:selected={pref.ytCookieBrowser === b.id}
-                        onclick={() => setBrowserMode("YouTube", b.id)}
-                      >
-                        {b.label}
-                        {#if foundBrowsers.includes(b.id)}
-                          <Check size={12} />
-                        {/if}
-                      </button>
-                    {/each}
-                  </div>
-                </div>
-              {:else}
-                <div class="account-actions">
-                  <button
-                    class="primary"
-                    class:loading={importingPlatform === "YouTube"}
-                    disabled={importingPlatform === "YouTube"}
-                    onclick={() => importCookieFile("YouTube")}
-                  >
-                    <span class="btn-label">
-                      <FileUp size={15} />
-                      Импортировать cookies.txt
-                    </span>
-                  </button>
-                  <button
-                    onclick={() =>
-                      setBrowserMode(
-                        "YouTube",
-                        (foundBrowsers[0] as CookieBrowser) || "chrome",
-                      )}
-                  >
-                    <Globe size={15} />
-                    Читать из браузера
-                  </button>
-                </div>
-              {/if}
-            </div>
-          </div>
-
-          <!-- VK Видео -->
-          <div class="account-block">
-            <div class="account-head">
-              <div>
-                <h3>VK Видео</h3>
-                <div
-                  class="status-pill"
-                  class:connected={pref.vkCookieMode !== "none"}
-                >
-                  <i
-                    class="status-dot"
-                    class:on={pref.vkCookieMode !== "none"}
-                  ></i>
-                  {cookieStatusText(
-                    pref.vkCookieMode,
-                    pref.vkCookieFile,
-                    pref.vkCookieBrowser,
-                  )}
-                </div>
-              </div>
-              <div class="row">
-                <button onclick={openVkLogin}>
-                  <ExternalLink size={15} />
-                  Войти в окне VK
-                </button>
-                {#if pref.vkCookieMode !== "none"}
-                  <button
-                    class="danger-ghost"
-                    onclick={() => disconnectCookies("VK Видео")}
-                  >
-                    <Unplug size={15} />
-                    Отключить
-                  </button>
-                {/if}
-              </div>
-            </div>
-
-            <div class="account-controls">
-              <div class="setting-row compact">
-                <span class="setting-label">Способ подключения cookies</span>
-                <div class="segmented" role="radiogroup" aria-label="Способ VK">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={pref.vkCookieMode === "file"}
-                    class:selected={pref.vkCookieMode === "file"}
-                    onclick={() => importCookieFile("VK Видео")}
-                    disabled={importingPlatform === "VK Видео"}
-                  >
-                    <FileUp size={14} />
-                    cookies.txt
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={pref.vkCookieMode === "browser"}
-                    class:selected={pref.vkCookieMode === "browser"}
-                    onclick={() =>
-                      setBrowserMode("VK Видео", pref.vkCookieBrowser)}
-                  >
-                    <Globe size={14} />
-                    Из браузера
-                  </button>
-                </div>
-              </div>
-
-              {#if pref.vkCookieMode === "file"}
-                <div class="setting-row compact">
-                  <div class="setting-info">
-                    <span class="setting-label">Файл Netscape cookies.txt</span>
-                    <span class="setting-desc"
-                      >{pref.vkCookieFile || "Локальная копия подключена"}</span
-                    >
-                  </div>
-                  <button
-                    class:loading={importingPlatform === "VK Видео"}
-                    disabled={importingPlatform === "VK Видео"}
-                    onclick={() => importCookieFile("VK Видео")}
-                  >
-                    <span class="btn-label">Заменить файл</span>
-                  </button>
-                </div>
-              {:else if pref.vkCookieMode === "browser"}
-                <div class="setting-row compact">
-                  <div class="setting-info">
-                    <span class="setting-label">Установленный браузер</span>
-                    <span class="setting-desc"
-                      >Используется для загрузки метаданных и закрытых видео VK</span
-                    >
-                  </div>
-                  <div class="segmented" role="radiogroup" aria-label="Браузер VK">
-                    {#each browsers as b}
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={pref.vkCookieBrowser === b.id}
-                        class:selected={pref.vkCookieBrowser === b.id}
-                        onclick={() => setBrowserMode("VK Видео", b.id)}
-                      >
-                        {b.label}
-                        {#if foundBrowsers.includes(b.id)}
-                          <Check size={12} />
-                        {/if}
-                      </button>
-                    {/each}
-                  </div>
-                </div>
-              {:else}
-                <div class="account-actions">
-                  <button
-                    class="primary"
-                    class:loading={importingPlatform === "VK Видео"}
-                    disabled={importingPlatform === "VK Видео"}
-                    onclick={() => importCookieFile("VK Видео")}
-                  >
-                    <span class="btn-label">
-                      <FileUp size={15} />
-                      Импортировать cookies.txt
-                    </span>
-                  </button>
-                  <button
-                    onclick={() =>
-                      setBrowserMode(
-                        "VK Видео",
-                        (foundBrowsers[0] as CookieBrowser) || "chrome",
-                      )}
-                  >
-                    <Globe size={15} />
-                    Читать из браузера
-                  </button>
-                </div>
-              {/if}
-            </div>
-          </div>
-        {:else if n === 3}
           <!-- 4. Интерфейс -->
           <div class="group-title">Внешний вид и эффекты</div>
 
@@ -1456,7 +924,7 @@
               <option value="ru">Русский</option>
             </select>
           </div>
-        {:else if n === 4}
+        {:else if n === 3}
           <!-- 5. Хранилище и данные -->
           <div class="group-title">Папка данных и кэш</div>
 
@@ -1543,7 +1011,7 @@
             <div class="setting-info">
               <span class="setting-label">Экспорт и импорт (JSON)</span>
               <span class="setting-desc"
-                >Плейлисты, понравившиеся и настройки (без cookies)</span
+                >Плейлисты, понравившиеся и настройки</span
               >
             </div>
             <div class="row">
@@ -1562,7 +1030,7 @@
             <div class="setting-info">
               <span class="setting-label">Полный сброс Linky</span>
               <span class="setting-desc"
-                >Удалит все плейлисты, историю, cookies и сбросит настройки</span
+                >Удалит все плейлисты, историю и сбросит настройки</span
               >
             </div>
             <button
@@ -1573,57 +1041,8 @@
               Сбросить всё
             </button>
           </div>
-        {:else if n === 5}
+        {:else if n === 4}
           <!-- 6. Компоненты и обновления -->
-          <div class="group-title">yt-dlp</div>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-label">Текущая версия yt-dlp</span>
-              <span class="setting-desc mono">{versions.yt}</span>
-            </div>
-            <button
-              class="primary"
-              class:loading={busy}
-              disabled={busy}
-              onclick={async () => {
-                busy = true;
-                await update();
-                await refresh();
-                busy = false;
-              }}
-            >
-              <span class="btn-label">
-                <RefreshCw size={15} />
-                Проверить обновление
-              </span>
-            </button>
-          </div>
-
-          <label class="setting-row">
-            <span class="setting-info">
-              <span class="setting-label">Обновлять yt-dlp при запуске</span>
-            </span>
-            <input type="checkbox" class="switch" bind:checked={pref.auto} />
-          </label>
-
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-label">Канал обновлений</span>
-            </div>
-            <div class="segmented" role="radiogroup">
-              {#each ["stable", "nightly"] as ch}
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={pref.channel === ch}
-                  class:selected={pref.channel === ch}
-                  onclick={() => (pref.channel = ch)}>{ch}</button
-                >
-              {/each}
-            </div>
-          </div>
-
           <div class="group-title">FFmpeg</div>
 
           <div class="setting-row">
@@ -1710,7 +1129,7 @@
                 else if (appUpdate.phase === "downloading") void invoke("pause_app_update");
               }} />
           </label>
-        {:else if n === 6}
+        {:else if n === 5}
           <!-- 7. Горячие клавиши -->
           <p class="hint">
             Кликните по полю сочетания и нажмите нужную комбинацию клавиш.
@@ -1748,7 +1167,7 @@
               </div>
             </div>
           {/each}
-        {:else if n === 7}
+        {:else if n === 6}
           <!-- 8. О программе -->
           <div class="about-card">
             <div class="about-brand">
@@ -1756,7 +1175,7 @@
               <div>
                 <h2 class="about-title">Lin<em>ky</em></h2>
                 <span class="setting-desc"
-                  >Локальный видеоклиент без рекламы · Версия {versions.app}</span
+                  >Аниме · Версия {versions.app}</span
                 >
               </div>
             </div>
@@ -1776,7 +1195,7 @@
               </div>
               <div class="meta-cell">
                 <span>Хранение</span>
-                <b>100% локально</b>
+                <b>Локальная библиотека</b>
               </div>
             </div>
 
@@ -1814,7 +1233,7 @@
       >
     </div>
     <p>
-      Все плейлисты, понравившиеся, история просмотров, подключённые cookies и
+      Все плейлисты, понравившиеся, история просмотров, поисковые запросы и
       настройки будут безвозвратно удалены.
     </p>
     <div class="row modal-actions">
@@ -1845,7 +1264,6 @@
       <div><b>Svelte 5</b><span>MIT</span></div>
       <div><b>hls.js</b><span>Apache-2.0</span></div>
       <div><b>Lucide Icons</b><span>ISC</span></div>
-      <div><b>yt-dlp</b><span>Unlicense</span></div>
       <div><b>FFmpeg</b><span>LGPL / GPL</span></div>
       <div><b>Unbounded & Manrope</b><span>SIL OFL 1.1</span></div>
     </div>
@@ -1968,10 +1386,6 @@
     border-bottom: 1px solid var(--line);
     flex-wrap: wrap;
   }
-  .setting-row.compact {
-    min-height: 48px;
-    padding: 10px 0;
-  }
   .setting-info {
     display: flex;
     flex-direction: column;
@@ -1993,11 +1407,6 @@
   .mono {
     font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
     font-size: 12px;
-  }
-  .sub-group {
-    padding-left: 16px;
-    border-left: 2px solid var(--line);
-    margin: 8px 0 12px;
   }
   .codec-badge {
     display: inline-block;
@@ -2111,78 +1520,6 @@
   input.switch:disabled {
     opacity: 0.4;
     cursor: default;
-  }
-  .callout {
-    display: flex;
-    align-items: flex-start;
-    gap: 14px;
-    padding: 16px 18px;
-    background: var(--panel);
-    border-radius: 10px;
-    margin-bottom: 24px;
-    color: var(--mint);
-  }
-  .callout strong {
-    display: block;
-    color: var(--text);
-    font-size: 14px;
-    margin-bottom: 4px;
-  }
-  .callout p {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.55;
-    color: var(--dim);
-  }
-  .account-block {
-    padding: 20px 0 24px;
-    border-bottom: 1px solid var(--line);
-  }
-  .account-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-    margin-bottom: 14px;
-  }
-  .account-head h3 {
-    margin: 0 0 6px;
-    font-family: "Unbounded Variable", sans-serif;
-    font-size: 18px;
-    font-weight: 700;
-  }
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--muted);
-  }
-  .status-pill.connected {
-    color: var(--mint);
-  }
-  .status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--muted);
-    display: inline-block;
-    flex: none;
-  }
-  .status-dot.on {
-    background: var(--mint);
-  }
-  .account-controls {
-    padding-left: 2px;
-  }
-  .account-actions {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding-top: 12px;
   }
   .ghost {
     background: transparent;

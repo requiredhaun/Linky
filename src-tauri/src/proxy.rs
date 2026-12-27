@@ -17,7 +17,6 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct Entry {
     url: String,
-    backup: Option<String>,
     referer: Option<String>,
 }
 
@@ -82,66 +81,16 @@ impl Proxy {
         self.urls.lock().unwrap().clear()
     }
 
-    pub fn register(&self, url: &str) -> String {
-        self.register_with_referer(url, None)
-    }
-
     pub fn register_with_referer(&self, url: &str, referer: Option<String>) -> String {
-        self.add(url, referer, None)
-    }
-
-    fn add(&self, url: &str, referer: Option<String>, backup: Option<String>) -> String {
         let key = Uuid::new_v4().simple().to_string();
         self.urls.lock().unwrap().insert(
             key.clone(),
             Entry {
                 url: url.to_owned(),
-                backup,
                 referer,
             },
         );
         format!("{}/{}", self.base, key)
-    }
-
-    /// Fire-and-forget warm-up of an HLS playlist registered on this proxy.
-    /// While `resolve` serializes back to the WebView and hls.js boots up,
-    /// the manifest is already fetched and cached in RAM.
-    pub fn prefetch(&self, proxy_url: &str) {
-        let Some(key) = proxy_url.rsplit('/').next().map(str::to_owned) else {
-            return;
-        };
-        let proxy = self.clone();
-        tokio::spawn(async move {
-            let entry = { proxy.urls.lock().unwrap().get(&key).cloned() };
-            let Some(entry) = entry else {
-                return;
-            };
-            if proxy.cached(&entry.url, &entry.referer).is_some() {
-                return;
-            }
-            let mut req = proxy.client.get(&entry.url);
-            if let Some(ref referer) = entry.referer {
-                req = req.header(header::REFERER, referer);
-            }
-            let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(6), req.send()).await else {
-                return;
-            };
-            if !resp.status().is_success() {
-                return;
-            }
-            let mime = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let base = resp.url().clone();
-            if mime.contains("mpegurl") || base.path().ends_with(".m3u8") {
-                if let Ok(text) = resp.text().await {
-                    proxy.remember(&entry.url, &entry.referer, &base, &text);
-                }
-            }
-        });
     }
 
     // Cache the original text, then issue fresh localhost keys on each load.
@@ -194,21 +143,6 @@ impl Proxy {
         let mut i = 0;
         while i < lines.len() {
             let line = lines[i];
-            // Expose one level per bitrate. A duplicate CDN entry can make
-            // hls.js switch mirrors mid-playback even on a healthy connection.
-            if !in_ad_block
-                && line.starts_with("#EXT-X-STREAM-INF")
-                && lines.get(i + 2) == Some(&line)
-            {
-                if let Some((direct, cdn)) = rutube_pair(&lines[i..]) {
-                    output.push_str(line);
-                    output.push('\n');
-                    output.push_str(&self.add(direct, referer.clone(), Some(cdn.into())));
-                    output.push('\n');
-                    i += 4;
-                    continue;
-                }
-            }
             if line.starts_with("#EXT-X-CUE-OUT")
                 || (line.starts_with("#EXT-X-DATERANGE") && line.contains("SCTE35-OUT"))
             {
@@ -261,24 +195,6 @@ impl Proxy {
     }
 }
 
-fn rutube_pair<'a>(lines: &[&'a str]) -> Option<(&'a str, &'a str)> {
-    let a = *lines.get(1)?;
-    let b = *lines.get(3)?;
-    let first = Url::parse(a).ok()?;
-    let second = Url::parse(b).ok()?;
-    if first.scheme() != "https" || second.scheme() != "https" {
-        return None;
-    }
-    let (ha, hb) = (first.host_str()?, second.host_str()?);
-    if ha.ends_with(".rutube.ru") && hb.ends_with(".rtbcdn.ru") {
-        Some((a, b))
-    } else if hb.ends_with(".rutube.ru") && ha.ends_with(".rtbcdn.ru") {
-        Some((b, a))
-    } else {
-        None
-    }
-}
-
 async fn fetch(State(p): State<Proxy>, Path(key): Path<String>, headers: HeaderMap) -> Response {
     let mut res = match relay(&p, key, headers).await {
         Ok(r) => r,
@@ -321,12 +237,7 @@ async fn relay(p: &Proxy, key: String, headers: HeaderMap) -> anyhow::Result<Res
         }
         request
     };
-    let upstream = if let Some(backup) = &entry.backup {
-        match tokio::time::timeout(Duration::from_secs(4), build_req(&entry.url).send()).await {
-            Ok(Ok(response)) if response.status().is_success() => response,
-            _ => build_req(backup).send().await?,
-        }
-    } else {
+    let upstream = {
         match build_req(&entry.url).send().await {
             Ok(resp) => resp,
             Err(_) => build_req(&entry.url).send().await?,
@@ -369,7 +280,7 @@ mod tests {
     #[tokio::test]
     async fn cached_vod_survives_key_reset_but_live_is_never_cached() {
         let proxy = Proxy::start().await.unwrap();
-        let base = Url::parse("https://river-1.rutube.ru/video.m3u8").unwrap();
+        let base = Url::parse("https://example.org/video.m3u8").unwrap();
         let live = "#EXTM3U\n#EXTINF:4,\nchunk.ts\n";
         proxy.remember(base.as_str(), &None, &base, live);
         assert!(proxy.cached(base.as_str(), &None).is_none());
@@ -379,24 +290,6 @@ mod tests {
         proxy.reset();
         let (url, body) = proxy.cached(base.as_str(), &None).unwrap();
         assert_ne!(old, proxy.playlist(&url, &body, &None));
-    }
-
-    #[tokio::test]
-    async fn alternate_hosts_share_a_level_but_keep_their_own_urls() {
-        let proxy = Proxy::start().await.unwrap();
-        let base = Url::parse("https://rutube.ru/master.m3u8").unwrap();
-        let tag = "#EXT-X-STREAM-INF:BANDWIDTH=200000";
-        let a = "https://a.rtbcdn.ru/video.m3u8?sign=1";
-        let b = "https://b.rutube.ru/video.m3u8?sign=2";
-        for (first, second) in [(a, b), (b, a)] {
-            let input = format!("#EXTM3U\n{tag}\n{first}\n{tag}\n{second}\n");
-            let body = proxy.playlist(&base, &input, &None);
-            assert_eq!(body.matches(tag).count(), 1);
-            let id = body.lines().last().unwrap().rsplit('/').next().unwrap();
-            let entry = &proxy.urls.lock().unwrap()[id];
-            assert_eq!(entry.url, b);
-            assert_eq!(entry.backup.as_deref(), Some(a));
-        }
     }
 
     #[tokio::test]

@@ -72,8 +72,6 @@ class LinkyDatabase(context: Context) : SQLiteOpenHelper(context, "linky.sqlite"
             put("safeSearch", p.safeSearch.toString())
             put("saveSearchHistory", p.saveSearchHistory.toString())
             put("suggestions", p.suggestions.toString())
-            put("ytCookie", p.ytCookie)
-            put("vkCookie", p.vkCookie)
             put("glow", p.glow.toString())
             put("dots", p.dots.toString())
             put("ecoMode", p.ecoMode.toString())
@@ -109,17 +107,13 @@ class LinkyDatabase(context: Context) : SQLiteOpenHelper(context, "linky.sqlite"
             sponsorBlock = m["sponsorBlock"]?.toBooleanStrictOrNull() ?: d.sponsorBlock,
             sponsorAutoSkip = m["sponsorAutoSkip"]?.toBooleanStrictOrNull() ?: d.sponsorAutoSkip,
             sponsorCategories = strList("sponsorCategories", d.sponsorCategories),
-            enabledPlatforms = strList("enabledPlatforms", d.enabledPlatforms).ifEmpty { d.enabledPlatforms },
             mixMode = m["mixMode"] ?: d.mixMode,
-            firstPlatform = m["firstPlatform"] ?: d.firstPlatform,
             resultsPerPlatform = m["resultsPerPlatform"]?.toIntOrNull() ?: d.resultsPerPlatform,
             region = m["region"] ?: d.region,
             lang = m["lang"] ?: d.lang,
             safeSearch = m["safeSearch"]?.toBooleanStrictOrNull() ?: d.safeSearch,
             saveSearchHistory = m["saveSearchHistory"]?.toBooleanStrictOrNull() ?: d.saveSearchHistory,
             suggestions = m["suggestions"]?.toBooleanStrictOrNull() ?: d.suggestions,
-            ytCookie = m["ytCookie"] ?: "",
-            vkCookie = m["vkCookie"] ?: "",
             glow = m["glow"]?.toBooleanStrictOrNull() ?: d.glow,
             dots = m["dots"]?.toBooleanStrictOrNull() ?: d.dots,
             ecoMode = m["ecoMode"]?.toBooleanStrictOrNull() ?: d.ecoMode,
@@ -146,6 +140,10 @@ class LinkyDatabase(context: Context) : SQLiteOpenHelper(context, "linky.sqlite"
         readableDatabase.rawQuery("SELECT value FROM library WHERE key = ?", arrayOf(key)).use { c ->
             return if (c.moveToFirst()) c.getString(0) else null
         }
+    }
+
+    fun preserveLibrary() {
+        writableDatabase.execSQL("CREATE TABLE IF NOT EXISTS library_before_cinema AS SELECT * FROM library")
     }
 
     fun saveHistory(items: List<HistoryEntry>) {
@@ -196,7 +194,7 @@ class LinkyDatabase(context: Context) : SQLiteOpenHelper(context, "linky.sqlite"
     fun exportJson(prefs: AppPrefs, likes: List<Video>, playlists: List<Playlist>, channels: List<ChannelRef>): String {
         val root = JSONObject().apply {
             put("app", "Linky")
-            put("version", "0.4.1")
+            put("version", "0.5.1")
             put("likes", JSONArray().apply { likes.forEach { put(it.toJson()) } })
             put("lists", JSONArray().apply { playlists.forEach { put(it.toJson()) } })
             put("channels", JSONArray().apply { channels.forEach { put(it.toJson()) } })
@@ -216,6 +214,7 @@ class LinkyDatabase(context: Context) : SQLiteOpenHelper(context, "linky.sqlite"
     }
 
     fun resetAll() {
+        writableDatabase.execSQL("DROP TABLE IF EXISTS library_before_cinema")
         writableDatabase.delete("settings", null, null)
         writableDatabase.delete("library", null, null)
     }

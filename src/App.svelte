@@ -3,6 +3,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { p2p, joinRoom, disconnectP2P } from "./p2p.svelte";
   import { videoLink } from "./links";
+  import { catalog, categories } from "./catalog";
   import { onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
@@ -25,11 +26,8 @@
     Trash2,
     RefreshCw,
     Copy,
-    Sparkles,
     Play,
-    KeyRound,
-    Tv,
-    Users,
+    Tv, Users,
   } from "@lucide/svelte";
   import { flip } from "svelte/animate";
   import { fade } from "svelte/transition";
@@ -42,13 +40,10 @@
     dismissToast,
     pauseToast,
     resumeToast,
-    connectedAccountsCount,
     like,
     newTab,
     key,
-    sources,
     lookup,
-    update,
     channelFromVideo,
     channelKey,
     channelFeed,
@@ -57,7 +52,6 @@
     type List,
     type ChannelRef,
   } from "./state.svelte";
-  import { makeMix, familiar } from "./mixes";
   import Wave from "./Wave.svelte";
   import Card from "./Card.svelte";
   import { preview } from "./preview";
@@ -82,12 +76,18 @@
   const kind = $derived(page.kind);
   const list = $derived(db.lists.find((l) => l.id === page.list));
   const history = $derived(db.history.map((e) => e.video));
-  const unfinished = $derived(
-    db.history
-      .filter((e) => e.position > 3 && e.position < e.video.duration - 5)
-      .map((e) => e.video),
-  );
-  const accountsCount = $derived(connectedAccountsCount());
+  const unfinished = $derived.by(() => {
+    const seen = new Set<string>();
+    const items: Video[] = [];
+    for (const {video, position} of db.history) {
+      const id = video.channel_id || video.id.split("_")[0];
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (position > 3 && (!video.duration || position < video.duration - 5)) items.push(video);
+      if (items.length === 4) break;
+    }
+    return items;
+  });
 
   const ambientTheme = $derived.by(() => {
     switch (kind) {
@@ -203,10 +203,11 @@
     tipText = "";
   }
 
-  let feed = $state<Video[]>([]),
+  let feed = $state.raw<Video[]>([]),
     loadingFeed = $state(false),
-    topic = $state("Для вас");
-  const topics = ["Для вас", "Путешествия", "Наука", "Технологии", "Природа"];
+    topic = $state<string>("AniLiberty");
+  const sorts = new Map<string,string>(categories.map(c => [c.label, c.id]));
+  const topics = [...sorts.keys()];
 
   let pending = $state<string[]>([]),
     loadingMoreSearch = $state<string[]>([]),
@@ -242,110 +243,38 @@
       .slice(0, 6),
   );
 
-  const videos = $derived.by(() => {
-    if (filter !== "Все") return results[filter] ?? [];
-    const multi = pref.enabled.map((s) => results[s] ?? []);
-    if (pref.mix === "Сначала выбранная")
-      return [
-        ...(results[pref.first] ?? []),
-        ...pref.enabled
-          .filter((s) => s !== pref.first)
-          .flatMap((s) => results[s] ?? []),
-      ];
-    if (pref.mix === "По релевантности")
-      return multi.flat().sort((a, b) => score(b) - score(a));
-    const maxLen = Math.max(0, ...multi.map((arr) => arr.length));
-    return Array.from({ length: maxLen }, (_, i) =>
-      multi.flatMap((arr) => (arr[i] ? [arr[i]] : [])),
-    ).flat();
-  });
+  const videos = $derived(results["Аниме"] ?? []);
 
-  function score(v: Video) {
-    return (page.query || "")
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((w) => v.title.toLowerCase().includes(w)).length;
-  }
-
-  let building = $state(false);
-  let mixJob = 0;
-  async function createMix(fresh: boolean) {
-    const job = ++mixJob;
-    building = true;
-    try {
-      const items = await makeMix(fresh, feed);
-      if (job !== mixJob || !dialog.open) return;
-      if (!items.length) {
-        dialog.close();
-        notify("Нет доступных роликов. Попробуйте ещё раз.");
-        return;
-      }
-      const title = fresh ? "Что-то новое" : "Знакомое";
-      const id = crypto.randomUUID();
-      const number =
-        db.lists.filter((l) => l.title.startsWith(title)).length + 1;
-      db.lists.unshift({
-        id,
-        title: title + (number > 1 ? " · " + number : ""),
-        items,
-      });
-      dialog.close();
-      go({ kind: "Плейлист", list: id });
-    } finally {
-      if (job === mixJob) building = false;
-    }
+  function surprise() {
+    if (!feed.length) return go({kind:"Аниме"});
+    open(feed[Math.floor(Math.random() * feed.length)]);
   }
 
   let feedRun = 0;
   async function discover(t: string, refresh = false) {
     const run = ++feedRun;
     topic = t;
-    const source = pref.enabled.includes("Rutube") ? "Rutube" : pref.enabled[0];
-    const slot = "linky:feed:" + [source, t, pref.lang, pref.region].join(":");
-    let saved: Video[] = [];
-    try {
-      const entry = JSON.parse(localStorage.getItem(slot) ?? "null");
-      if (entry && Date.now() - entry.time < 86400000) saved = entry.items;
-    } catch {}
-    feed = saved;
+    const sort = sorts.get(t) ?? "top";
     loadingFeed = true;
-    const queries =
-      t === "Для вас"
-        ? [
-            "путешествия Исландия 4к",
-            "космос документальный фильм",
-            "автомобили тест драйв",
-            "дикая природа океан",
-          ]
-        : [t];
-    if (source !== "Rutube") queries.splice(1);
-    const rows: Video[][] = queries.map(() => []);
-    function merged() {
-      const unique = new Map<string, Video>();
-      for (let i = 0; i < 12; i++)
-        for (const row of rows) if (row[i]) unique.set(key(row[i]), row[i]);
-      return [...unique.values()].slice(0, 12);
+    if (!refresh) feed = [];
+    const show = (items:Video[]) => {
+      if (run === feedRun) feed = items.slice(0,12);
+    };
+    try {
+      show(await catalog(sort,1,refresh,show));
+    } catch {
+      if (run === feedRun && feed.length) notify("Нет связи с каталогом. Показана сохранённая подборка.");
+      else if (run === feedRun && sort === "aniliberty") {
+        notify("AniLiberty недоступен. Открываем топ рейтинга.");
+        await discover("Топ рейтинга");
+      }
+    } finally {
+      if (run === feedRun) loadingFeed = false;
     }
-    await Promise.all(
-      queries.map(async (q, i) => {
-        rows[i] = await lookup(source, q, 12, refresh).catch(() => []);
-        if (run === feedRun && !saved.length && rows[i].length) feed = merged();
-      }),
-    );
-    if (run !== feedRun) return;
-    const items = merged();
-    if (items.length) {
-      feed = items;
-      try {
-        localStorage.setItem(slot, JSON.stringify({ time: Date.now(), items }));
-      } catch {}
-    }
-    loadingFeed = false;
   }
 
   function runSearch(query: string, retry?: string) {
-    const interactive =
-      retry === "VK Видео" && errors[retry]?.includes("проверк");
+    const interactive = false;
     const n = retry ? generation : ++generation;
     if (!retry) {
       results = {};
@@ -406,7 +335,9 @@
           }
         })
         .catch(() => {
-          if (n === generation) exhausted[s] = true;
+          if (n !== generation) return;
+          searchPages[s] = nextPage - 1;
+          notify("Не удалось загрузить следующую страницу. Нажмите «Загрузить ещё».");
         })
         .finally(() => {
           if (n === generation)
@@ -462,7 +393,7 @@
     const saved = [...history, ...db.likes, ...feed, ...videos].find(
       (v) => key(v) === key(link.video),
     );
-    go({ kind: "Видео", video: saved ?? link.video, start: link.start }, tab);
+    open(saved ?? link.video, tab);
     return true;
   }
 
@@ -481,7 +412,7 @@
     const links = await invoke<string[]>("take_links");
     for (const text of links)
       if (!openLink(text, true))
-        notify("Поддерживаются ссылки на видео YouTube, Rutube и VK Видео");
+        notify("Поддерживаются ссылки на релизы аниме");
   }
 
   function submit(q: string) {
@@ -489,7 +420,7 @@
     if (!query) return field?.focus();
     if (openLink(query)) return;
     if (/^https?:\/\//i.test(query)) {
-      notify("Проверьте ссылку на видео YouTube, Rutube или VK Видео");
+      notify("Вставьте ссылку на релиз аниме");
       return;
     }
     if (pref.record)
@@ -589,17 +520,22 @@
   }
 
   const joinTitle = "Войти по коду";
+  const sharedId = $derived(p2p.shared?.video.id);
   $effect(() => {
-    const shared = p2p.shared;
-    if (popup !== joinTitle || !shared || !dialog?.open) return;
+    const id = sharedId;
+    if (!id) return;
     untrack(() => {
-      popup = "";
-      name = "";
-      dialog.close();
-      go({ kind: "Видео", video: $state.snapshot(shared.video), start: shared.time });
+      const room = p2p.shared;
+      if (!room || p2p.role !== "guest") return;
+      if (popup === joinTitle) {
+        popup = "";
+        dialog.close();
+        name = "";
+        notify("Звук выключен. Включите его у себя в плеере.");
+      } else if (!page.video || page.video.id === id) return;
+      go({ kind: "Видео", video: $state.snapshot(room.video) });
     });
   });
-
   function confirm() {
     if (popup === joinTitle) {
       if (p2p.status === "idle") void joinRoom(name);
@@ -676,11 +612,18 @@
     } else player?.shortcut(i);
   }
 
+  let lastTab = "";
   let lastPage: Page | undefined;
   $effect(() => {
     if (!ui.ready) return;
     const p = page;
-    if (p === lastPage) return;
+    const tab = db.active;
+    if (p === lastPage && lastTab === tab) return;
+    untrack(() => {
+      if (p2p.status !== "idle" && (tab !== lastTab || !p.video ||
+          (p2p.role === "guest" && p.video.id !== p2p.shared?.video.id))) disconnectP2P();
+    });
+    lastTab = tab;
     lastPage = p;
     input = p.query ?? "";
     suggest = false;
@@ -694,13 +637,21 @@
     tick().then(() => main?.scrollTo(0, 0));
   });
 
-  $effect(() => {
-    if (ui.ready) {
-      const data = $state.snapshot(db);
-      const id = setTimeout(() => persist(data), 180);
-      return () => clearTimeout(id);
-    }
-  });
+  // Track sections separately. A playback tick should only serialize history.
+  const dirty: Partial<typeof db> = {};
+  let flush: number | undefined;
+  for (const section of Object.keys(db) as (keyof typeof db)[]) {
+    $effect(() => {
+      if (!ui.ready) return;
+      const snapshot = $state.snapshot(db[section]);
+      Object.assign(dirty, { [section]: snapshot });
+      clearTimeout(flush);
+      flush = window.setTimeout(() => {
+        void persist({ ...dirty });
+        for (const key of Object.keys(dirty)) delete dirty[key as keyof typeof db];
+      }, 240);
+    });
+  }
 
   let compact = $state(false),
     hotkeyAvailable = $state(true);
@@ -708,7 +659,7 @@
 
   const queue = $derived.by(() => {
     if (!page.video) return [];
-    if (list) return list.items;
+    if (list) return list.items.filter(item => !item.id.endsWith("_0"));
     const id = key(page.video);
     const fromChannel =
       channelFeed[channelKey(channelFromVideo(page.video))] ?? [];
@@ -789,8 +740,7 @@
         }
       }),
     ];
-    Promise.all(handlers).then(async () => {
-      await init();
+    Promise.all([...handlers, init()]).then(async () => {
       await incoming();
       requestAnimationFrame(updateTabLine);
     });
@@ -831,8 +781,8 @@
     <input
       bind:this={field}
       bind:value={input}
-      placeholder="Поиск видео или прямая ссылка"
-      aria-label="Поиск видео"
+      placeholder="Название аниме или ссылка на тайтл…"
+      aria-label="Поиск аниме"
       aria-expanded={suggest && pref.suggest && filteredQueries.length > 0}
       onfocus={() => {
         suggest = true;
@@ -921,7 +871,7 @@
 {#snippet channelsBlock()}
   {#if db.channels.length}
     <div class="row heading">
-      <h2>Ваши <em>каналы</em></h2>
+      <h2>Мои тайтлы</h2>
     </div>
     <div class="channels-grid">
       {#each db.channels as ch (channelKey(ch))}
@@ -979,8 +929,7 @@
   {:else}
     <div class="empty-state">
       <p>
-        Собирайте смешанные плейлисты из видео YouTube, Rutube и VK Видео в
-        одном списке.
+        Соберите первый плейлист с помощью кнопки на постере.
       </p>
     </div>
   {/if}
@@ -1063,38 +1012,15 @@
 
     <div class="spacer"></div>
 
-    <!-- Accounts & cookies quick switch in bottom rail -->
     <button
       class="icon"
-      class:active-standalone={kind === "Настройки" && ui.section === 2}
-      aria-label="Аккаунты и cookies"
-      onpointerenter={(e) =>
-        showTip(
-          accountsCount
-            ? `Аккаунты и cookies (${accountsCount})`
-            : "Аккаунты и cookies",
-          e,
-        )}
-      onpointerleave={hideTip}
-      onfocus={(e) => showTip("Аккаунты и cookies", e)}
-      onblur={hideTip}
-      onclick={() => openSettingsSection(2)}
-    >
-      <KeyRound size={20} />
-      {#if accountsCount > 0}
-        <span class="aside-badge" aria-hidden="true"></span>
-      {/if}
-    </button>
-
-    <button
-      class="icon"
-      class:active-standalone={kind === "Настройки" && ui.section !== 2}
+      class:active-standalone={kind === "Настройки"}
       aria-label="Настройки"
       onpointerenter={(e) => showTip("Настройки", e)}
       onpointerleave={hideTip}
       onfocus={(e) => showTip("Настройки", e)}
       onblur={hideTip}
-      onclick={() => openSettingsSection(ui.section === 2 ? 0 : ui.section)}
+      onclick={() => openSettingsSection(ui.section)}
     >
       <Settings size={21} />
     </button>
@@ -1264,66 +1190,26 @@
         <section class="page">
           {#if kind === "Главная"}
             <div class="hero" class:glow={pref.glow && !pref.eco}>
-              <Wave choose={() => modal("Создать микс")} />
-              <span class="hero-eyebrow"
-                >Локальный видеоклиент · без рекламы</span
-              >
-              <h1>Lin<em>ky</em></h1>
+              <Wave choose={surprise} />
+              <h1>Смотреть <em>аниме</em></h1>
               {@render searchBox()}
               <div class="row platforms">
-                {#each sources as s}
-                  <button
-                    class:muted={!pref.enabled.includes(s)}
-                    onclick={() => {
-                      if (pref.enabled.includes(s)) {
-                        if (pref.enabled.length > 1)
-                          pref.enabled = pref.enabled.filter((i) => i !== s);
-                        else notify("Выберите хотя бы один источник");
-                      } else pref.enabled.push(s);
-                    }}><span></span>{s}</button
-                  >
-                {/each}
-                <button
-                  class="join-room"
-                  onclick={() => {
-                    p2p.error = "";
-                    modal(joinTitle);
-                  }}
-                >
-                  <Users size={15} /> Войти по коду
+                <button onclick={() => go({kind:"Аниме"})}><Tv size={16}/>Каталог аниме</button>
+                <button class="join-room" onclick={() => { p2p.error = ""; modal(joinTitle); }}>
+                  <Users size={16}/>Войти по коду
                 </button>
-                <button
-                  class="account-chip"
-                  onclick={() => openSettingsSection(2)}
-                >
-                  <KeyRound size={13} />
-                  {accountsCount > 0
-                    ? `Cookies · ${accountsCount}`
-                    : "Cookies"}
-                </button>
+                {#if unfinished.length && pref.remember}
+                  <button onclick={() => open(unfinished[0])}><Play size={15}/>Продолжить серию</button>
+                {/if}
               </div>
             </div>
-
             {#if unfinished.length && pref.remember}
               <h2>Продолжить <em>просмотр</em></h2>
               {@render cards(unfinished.slice(0, 4))}
             {/if}
 
-            {#if history.length}
-              <h2>Недавние</h2>
-              {@render cards(history.slice(0, 4))}
-            {/if}
-
-            {#if db.channels.length}
-              {@render channelsBlock()}
-            {/if}
-
-            {#if db.lists.length}
-              {@render lists()}
-            {/if}
-
             <div class="heading row">
-              <h2>Что <em>посмотреть</em></h2>
+              <h2>Подборки</h2>
               <button
                 class="icon"
                 class:loading={loadingFeed}
@@ -1354,35 +1240,17 @@
               </div>
             {/if}
 
-            {#if !db.lists.length}
-              {@render lists()}
-            {/if}
           {:else if kind === "Поиск"}
-            <h1>По<em>иск</em></h1>
+            <h1>Поиск</h1>
             {@render searchBox()}
-            <div class="row filters">
-              {#each ["Все", ...pref.enabled] as s}
-                <button
-                  class:primary={filter === s}
-                  onclick={() => (page.filter = s)}>{s}</button
-                >
-              {/each}
-            </div>
+            {#if page.query}<h2>Аниме</h2>{/if}
             {#if page.query}
               {#each visibleErrors as [s, msg]}
                 <div class="notice-bar">
                   <span><b>{s}</b> · {msg}</span>
                   <div class="row">
-                    {#if msg.includes("cookies") || msg.includes("Аккаунты")}
-                      <button onclick={() => openSettingsSection(2)}>
-                        <KeyRound size={14} />
-                        Настроить cookies
-                      </button>
-                    {/if}
                     <button onclick={() => runSearch(page.query!, s)}>
-                      {s === "VK Видео" && msg.includes("проверк")
-                        ? "Открыть проверку"
-                        : "Повторить"}
+                      Повторить
                     </button>
                   </div>
                 </div>
@@ -1410,7 +1278,7 @@
                 {@render skeleton(8)}
               {:else if !visibleErrors.length}
                 <div class="empty-state">
-                  <p>Видео по запросу «{page.query}» не найдены.</p>
+                  <p>Аниме по запросу «{page.query}» не найдены.</p>
                 </div>
               {/if}
             {:else if db.queries.length}
@@ -1423,8 +1291,7 @@
             {:else}
               <div class="empty-state">
                 <p>
-                  Введите запрос или вставьте прямую ссылку на YouTube, Rutube
-                  или VK Видео.
+                  Введите название аниме или откройте ссылку на тайтл.
                 </p>
               </div>
             {/if}
@@ -1437,7 +1304,7 @@
               />
             {/await}
           {:else if kind === "Библиотека"}
-            <h1>Библио<em>тека</em></h1>
+            <h1>Библиотека</h1>
             <div class="row filters">
               <button onclick={() => go({ kind: "Понравившиеся" })}>
                 <Heart size={15} />
@@ -1456,7 +1323,6 @@
                 channel={page.channel}
                 {open}
                 {add}
-                openAccounts={() => openSettingsSection(2)}
               />
             {/await}
           {:else if kind === "Плейлист" && list}
@@ -1500,12 +1366,9 @@
                 miniActive={compact}
                 restore={() => panel("restore")}
                 dismiss={() => panel("dismiss")}
-                previousMini={at > 0 ? () => playNeighbor(-1) : undefined}
-                nextMini={at >= 0 && at < queue.length - 1 ? () => playNeighbor(1) : undefined}
-                openAccounts={() => openSettingsSection(2)}
+                previousMini={p2p.role !== "guest" && at > 0 ? () => playNeighbor(-1) : undefined}
+                nextMini={p2p.role !== "guest" && at >= 0 && at < queue.length - 1 ? () => playNeighbor(1) : undefined}
                 openChannel={(video, tab) => openChannel(video, tab)}
-                onRemoteVideo={(video, start) =>
-                  go({ kind: "Видео", video, start })}
                 channelVideos={channelFeed[channelKey(channelFromVideo(page.video))]}
                 {list}
                 {add}
@@ -1540,13 +1403,8 @@
     if (e.target === dialog) dialog.close();
   }}
   onclose={() => {
-    if (popup === joinTitle) {
-      name = "";
-      disconnectP2P();
-    }
+    if (popup === joinTitle) { disconnectP2P(); name = ""; }
     popup = "";
-    building = false;
-    mixJob++;
     lastOpener?.focus();
     lastOpener = null;
   }}
@@ -1567,7 +1425,7 @@
       >
     </div>
     {#if popup === joinTitle}
-      <p>Введите код комнаты друга. Видео откроется без звука.</p>
+      <p>Попросите друга открыть серию и нажать «Смотреть вместе». Введите его одноразовый код.</p>
       <input class="room-key" aria-label="Код комнаты" placeholder="ABCDE-23456"
         bind:value={name} maxlength="24" autocomplete="off" spellcheck="false"
         disabled={p2p.status !== "idle"} required />
@@ -1575,39 +1433,6 @@
       <button class="primary" type="submit" disabled={!name.trim() || p2p.status !== "idle"}>
         <Users size={16}/> {p2p.status === "idle" ? "Подключиться" : "Подключаемся…"}
       </button>
-      <small class="room-note">Для соединения используется PeerJS Cloud. Микрофон и экран не передаются.</small>
-    {:else if popup === "Создать микс"}
-      {#if building}
-        <p role="status">Подбираем видео…</p>
-      {:else}
-        <button
-          class="mix-choice"
-          type="button"
-          disabled={!familiar().length}
-          onclick={() => createMix(false)}
-        >
-          <History size={21} />
-          <span>
-            <b>Знакомое</b>
-            <small>
-              {familiar().length
-                ? "Из истории, избранного и плейлистов"
-                : "Сначала посмотрите или сохраните видео"}
-            </small>
-          </span>
-        </button>
-        <button
-          class="mix-choice"
-          type="button"
-          onclick={() => createMix(true)}
-        >
-          <Sparkles size={21} />
-          <span>
-            <b>Что-то новое</b>
-            <small>Видео, которых ещё нет в вашей библиотеке</small>
-          </span>
-        </button>
-      {/if}
     {:else if popup === "В плейлист"}
       {#each db.lists as l}
         <button
@@ -1657,25 +1482,11 @@
         onpointerleave={() => resumeToast(t.id)}
       >
         <span class="toast-text">{t.message}</span>
-        {#if t.action === "update"}
-          <button
-            onclick={() => {
-              dismissToast(t.id);
-              void update();
-            }}>Обновить yt-dlp</button
-          >
-        {:else if t.action === "appUpdate"}
+        {#if t.action === "appUpdate"}
           <button onclick={() => {
             dismissToast(t.id);
-            openSettingsSection(5);
+            openSettingsSection(4);
           }}>Обновления</button>
-        {:else if t.action === "cookies"}
-          <button
-            onclick={() => {
-              dismissToast(t.id);
-              openSettingsSection(2);
-            }}>Аккаунты</button
-          >
         {/if}
         <button
           class="icon"

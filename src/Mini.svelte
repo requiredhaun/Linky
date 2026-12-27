@@ -25,7 +25,6 @@
     time,
     duration,
     error,
-    fallback,
     toggle,
     mute,
     seek,
@@ -43,7 +42,6 @@
     time: number;
     duration: number;
     error: string;
-    fallback: boolean;
     toggle: () => void;
     mute: () => void;
     seek: (time: number) => void;
@@ -120,7 +118,6 @@
   class="mini-panel"
   class:video-mode={videoMode}
   class:top
-  class:fallback
   role="group"
   aria-label="Мини-плеер"
 >
@@ -160,7 +157,7 @@
         </div>{/if}
     </div>
   {/if}
-  {#if !fallback && duration > 0}
+  {#if duration > 0}
     <input
       class="mini-scrub"
       type="range"
@@ -218,11 +215,9 @@
     <button title="Следующее видео" disabled={!next} onclick={next}
       ><SkipForward size={16} fill="currentColor" /></button
     >
-    {#if !fallback}
       <button title={muted ? "Включить звук" : "Выключить звук"} onclick={mute}>
         {#if muted}<VolumeX size={16} />{:else}<Volume2 size={16} />{/if}
       </button>
-    {/if}
     <button
       class:active={pref.miniSubs}
       title="Субтитры мини-плеера"
@@ -337,11 +332,6 @@
     text-align: left;
     height: 30px;
     min-width: 0;
-  }
-  section.fallback .drag-bar,
-  section.fallback .strip {
-    opacity: 1;
-    pointer-events: auto;
   }
   @media (max-width: 385px) {
     .strip button:not(.name, .cover) {

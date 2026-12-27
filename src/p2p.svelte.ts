@@ -13,11 +13,7 @@ export type P2PChatMessage = {
 
 export type P2PSyncPacket =
   | { type: "video"; video: Video; time: number; paused: boolean; rate: number }
-  | { type: "play"; time: number }
-  | { type: "pause"; time: number }
-  | { type: "seek"; time: number }
-  | { type: "rate"; rate: number }
-  | { type: "heartbeat"; time: number; paused: boolean; rate: number }
+  | { type: "control"; id: string; time: number; paused: boolean; rate: number }
   | { type: "chat"; text: string }
   | { type: "request" }
   | { type: "ping"; ts: number }
@@ -25,12 +21,15 @@ export type P2PSyncPacket =
 
 const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const roomLifetime = 5 * 60_000;
-const label = "linky-watch-v2";
+const label = "linky-watch-anime-v3";
 
 export const p2p = $state({
   status: "idle" as P2PStatus,
   role: "" as "" | "host" | "guest",
   inviteCode: "",
+  guestMuted: true,
+  hostMuted: false,
+  unread: 0,
   rtt: 0,
   messages: [] as P2PChatMessage[],
   error: "",
@@ -106,26 +105,13 @@ function checkedVideo(input: unknown): Video | null {
   if (!input || typeof input !== "object") return null;
   const { platform, id, title } = input as Video;
   if (typeof id !== "string" || id.length > 80) return null;
-  let url: string;
-  if (platform === "YouTube" && /^[\w-]{11}$/.test(id))
-    url = "https://www.youtube.com/watch?v=" + id;
-  else if (platform === "Rutube" && /^[a-f0-9]{32}$/i.test(id))
-    url = "https://rutube.ru/video/" + id + "/";
-  else if (platform === "VK Видео" && /^-?\d+_\d+$/.test(id))
-    url = "https://vkvideo.ru/video" + id;
-  else if (
-    platform === "Аниме" &&
-    /^(y\d+(_\d+)?|\d+(_\d+(\.\d+)?)?)$/.test(id)
-  ) {
-    const series = id.split("_")[0];
-    url = series.startsWith("y")
-      ? "https://site.yummyani.me/catalog/item/" + series.slice(1)
-      : "https://aniliberty.top/anime/releases/release/" + series;
-  } else return null;
+  if (platform !== "Аниме" || !/^(?:y[1-9]\d{0,14}_[1-9]\d{0,15}|[1-9]\d{0,14}_\d{1,7}(?:\.\d{1,5})?)$/.test(id) || id.endsWith("_0")) return null;
+  const series = id.split("_")[0];
+  const url = series.startsWith("y")
+    ? "https://site.yummyani.me/catalog/item/" + series.slice(1)
+    : "https://aniliberty.top/anime/releases/release/" + series;
   return {
-    platform,
-    id,
-    url,
+    platform, id, url, channel_id: series, channel_url: url,
     title: typeof title === "string" ? title.slice(0, 240) : platform,
     channel: "",
     thumbnail: "",
@@ -143,58 +129,30 @@ function receive(value: unknown) {
     return;
   }
   if (msg.type === "chat") {
-    if (typeof msg.text === "string" && msg.text.length <= 400)
+    if (typeof msg.text === "string" && msg.text.trim() && msg.text.length <= 400) {
       pushMessage("peer", msg.text);
-    return;
-  }
-  if (
-    ![
-      "video",
-      "heartbeat",
-      "request",
-      "play",
-      "pause",
-      "seek",
-      "rate",
-    ].includes(msg.type)
-  )
-    return;
-  if (
-    msg.type !== "rate" &&
-    msg.type !== "request" &&
-    (!Number.isFinite(msg.time) || msg.time < 0 || msg.time > 604800)
-  )
-    return;
-  if (
-    (msg.type === "rate" || msg.type === "heartbeat" || msg.type === "video") &&
-    (!Number.isFinite(msg.rate) || msg.rate < 0.25 || msg.rate > 4)
-  )
-    return;
-  if (msg.type === "video" || msg.type === "heartbeat") {
-    if (p2p.role !== "guest" || typeof msg.paused !== "boolean") return;
-    if (msg.type === "video") {
-      const video = checkedVideo(msg.video);
-      if (!video) return;
-      const previous = p2p.shared?.video;
-      if (
-        previous &&
-        (previous.id !== video.id || previous.platform !== video.platform)
-      )
-        return;
-      clearTimeout(deadline);
-      p2p.shared = {
-        type: "video",
-        video,
-        time: msg.time,
-        rate: msg.rate,
-        paused: msg.paused,
-      };
-      remoteHandler?.(p2p.shared);
-      return;
+      p2p.unread++;
     }
+    return;
   }
-  if (p2p.role === "guest" && !p2p.shared) return;
-  remoteHandler?.(msg);
+  if (msg.type === "request") {
+    if (p2p.role === "host") remoteHandler?.(msg);
+    return;
+  }
+  if (msg.type !== "video" && msg.type !== "control") return;
+  if (!Number.isFinite(msg.time) || msg.time < 0 || msg.time > 604800 ||
+      !Number.isFinite(msg.rate) || msg.rate < 0.5 || msg.rate > 2 ||
+      typeof msg.paused !== "boolean") return;
+  if (msg.type === "control") {
+    if (p2p.role === "host" && typeof msg.id === "string") remoteHandler?.(msg);
+    return;
+  }
+  if (p2p.role !== "guest") return;
+  const video = checkedVideo(msg.video);
+  if (!video) return;
+  clearTimeout(deadline);
+  p2p.shared = {type:"video",video,time:msg.time,rate:msg.rate,paused:msg.paused};
+  remoteHandler?.(p2p.shared);
 }
 
 function wire(
@@ -220,10 +178,10 @@ function wire(
   const current = () => owner === peer && channel === link;
   link.on("open", () => {
     if (current())
-      void link.send({
+      void Promise.resolve(link.send({
         type: "hello",
         proof: p2p.role === "host" ? keys.host : keys.guest,
-      });
+      })).catch(() => { if (current()) end("Не удалось подтвердить подключение."); });
   });
   link.on("data", (value) => {
     if (!current()) return;
@@ -335,7 +293,9 @@ async function start(role: "host" | "guest", code: string) {
   }
 }
 
-export function createRoom() {
+export function createRoom(muted = false) {
+  if (p2p.status !== "idle") return;
+  p2p.hostMuted = muted;
   return start("host", newCode());
 }
 
@@ -343,7 +303,7 @@ export function joinRoom(input: string) {
   const code = input.toUpperCase().replace(/[\s-]/g, "");
   if (code.length !== 10 || [...code].some((c) => !alphabet.includes(c))) {
     p2p.error =
-      "Введите 10 символов из приглашения. Обоим участникам нужна версия 0.4.0 или новее.";
+      "Введите 10 символов из приглашения. Обоим участникам нужна версия 0.5.2 или новее.";
     return;
   }
   return start("guest", code);
@@ -408,6 +368,9 @@ export function disconnectP2P() {
     status: "idle",
     role: "",
     inviteCode: "",
+    guestMuted: true,
+    hostMuted: false,
+    unread: 0,
     shared: null,
     rtt: 0,
     messages: [],

@@ -5,17 +5,20 @@
   let hover = $state(false);
   import { db } from "./state.svelte";
   let canvas: HTMLCanvasElement;
-  let focused = $state(true);
+  let focused = $state(document.hasFocus());
+  let visible = $state(false);
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   let system = $state(reduced.matches);
   onMount(() => {
     const change = () => (system = reduced.matches);
+    const observer = new IntersectionObserver(([entry]) => visible = entry.isIntersecting);
+    observer.observe(canvas);
     reduced.addEventListener("change", change);
-    return () => reduced.removeEventListener("change", change);
+    return () => { observer.disconnect(); reduced.removeEventListener("change", change); };
   });
   $effect(() => {
     const animate =
-      focused &&
+      visible && focused &&
       db.prefs.dots &&
       !db.prefs.eco &&
       (db.prefs.motion === "Выключено" ||
@@ -36,14 +39,16 @@
           15 *
             Math.sqrt(Math.max(0, 1 - u * u)) *
             (0.36 + 0.64 * Math.abs(fold));
-        for (let y = -26; y <= 26; y++) {
+        const reach = width / 0.76;
+        const twist = 0.52 * cos(4 * u + t);
+        for (let y = Math.max(-26, Math.ceil(center - reach)); y <= Math.min(26, center + reach); y++) {
           const a = (y - center) / width;
           const edge = Math.max(
             0,
             Math.min(1, (1 - hypot(u * 0.82, a * 0.76)) * 4),
           );
           const spec =
-            0.34 + 0.66 * exp(-Math.pow((a + 0.52 * cos(4 * u + t)) * 2.45, 2));
+            0.34 + 0.66 * exp(-Math.pow((a + twist) * 2.45, 2));
           const phase = sin(x * 17 + y * 23 + t * 5);
           const strength =
             (0.24 + spec * 0.83) * edge * Math.min(1, (1 - Math.abs(u)) * 6);
@@ -69,7 +74,7 @@
       paint(animate ? Math.sin(performance.now() / 2050) * intensity : 0);
     draw();
     if (animate) {
-      const id = setInterval(draw, 100);
+      const id = setInterval(draw, hover ? 90 : 175);
       return () => clearInterval(id);
     }
   });
@@ -81,14 +86,14 @@
 />
 <button
   class="wave"
-  aria-label="Создать микс"
+  aria-label="Случайное аниме"
   onclick={choose}
   onpointerenter={() => (hover = true)}
   onpointerleave={() => (hover = false)}
 >
   <canvas bind:this={canvas} width="1200" height="600" aria-hidden="true"
   ></canvas>
-  <span><Shuffle size={16} />Создать микс</span>
+  <span><Shuffle size={16} />Случайное аниме</span>
 </button>
 
 <style>

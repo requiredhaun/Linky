@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -69,10 +71,12 @@ object Providers {
         }
     }
 
-    private fun getText(url: String, headers: Map<String, String> = emptyMap()): String {
+    // Optional season data must never hold playback up for a full read timeout.
+    private val extrasClient = httpClient.newBuilder().callTimeout(2500, TimeUnit.MILLISECONDS).build()
+    private fun getText(url: String, headers: Map<String, String> = emptyMap(), client: OkHttpClient = httpClient): String {
         val b = Request.Builder().url(url).header("User-Agent", UA)
         headers.forEach { (k, v) -> b.header(k, v) }
-        httpClient.newCall(b.build()).execute().use { resp ->
+        client.newCall(b.build()).execute().use { resp ->
             if (!resp.isSuccessful) error("Источник недоступен (${resp.code})")
             return resp.body?.string().orEmpty()
         }
@@ -98,7 +102,7 @@ object Providers {
         platformFilter: String = "Все",
         page: Int = 1
     ): Pair<List<Video>, List<String>> = coroutineScope {
-        val active = if (platformFilter == "Все") prefs.enabledPlatforms else listOf(platformFilter)
+        val active = listOf("Аниме")
         val errors = mutableListOf<String>()
         val jobs = active.map { plat ->
             plat to async(Dispatchers.IO) {
@@ -114,7 +118,6 @@ object Providers {
                 val friendly = when {
                     raw.contains("Unable to resolve host", true) || raw.contains("timeout", true) || raw.contains("reset", true) ->
                         "недоступен в текущей сети"
-                    raw.contains("Too many follow-up", true) -> "требуются cookies или вход"
                     else -> raw.ifBlank { "недоступен" }
                 }
                 errors.add("$plat: $friendly")
@@ -154,122 +157,28 @@ object Providers {
             }
 
             when (platform) {
-                "Rutube" -> searchRutube(q, count, p, prefs)
-                "Аниме" -> searchAnime(q, count, p)
-                "YouTube" -> searchYouTube(q, count, p, prefs)
-                "VK Видео" -> searchVk(q, count, p, prefs)
+                "Аниме" -> cachedPage("search:$count:$p:$q") { searchAnime(q, count, p) }
                 else -> emptyList()
             }
         }
 
     fun parseDirectUrl(url: String): Video? {
-        Regex("""rutube\.ru/(?:video|shorts|play/embed)/([a-fA-F0-9]{32})""").find(url)?.let { m ->
-            val id = m.groupValues[1]
-            return Video("Rutube", id, "https://rutube.ru/video/$id/", "Видео Rutube")
-        }
-        Regex("""(?:youtu\.be/|youtube\.com/(?:watch\?.*?v=|shorts/|embed/))([\w-]{11})""").find(url)?.let { m ->
-            val id = m.groupValues[1]
-            return Video("YouTube", id, "https://www.youtube.com/watch?v=$id", "Видео YouTube")
-        }
-        Regex("""(?:vkvideo\.ru|vk\.com|vk\.ru)/.*?video(-?\d+_\d+)""").find(url)?.let { m ->
-            val id = m.groupValues[1]
-            return Video("VK Видео", id, "https://vkvideo.ru/video$id", "Видео VK")
-        }
-        Regex("""aniliberty\.top/anime/releases/release/(\d+)""").find(url)?.let { m ->
-            val id = m.groupValues[1]
-            return Video("Аниме", "${id}_1", url, "Аниме AniLiberty", channelId = id)
-        }
-        return null
+        val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return null
+        if (uri.scheme != "https" || uri.userInfo != null || uri.port != -1) return null
+        val path = uri.path ?: return null
+        val id = when (uri.host) {
+            "aniliberty.top" -> Regex("/anime/releases/release/([0-9]+)/?").matchEntire(path)?.groupValues?.get(1)
+            "site.yummyani.me" -> Regex("/catalog/item/([0-9]+)/?").matchEntire(path)?.groupValues?.get(1)?.let { "y$it" }
+            else -> null
+        } ?: return null
+        return Video("Аниме", id + "_0", url, "Список серий", channelId = id)
     }
 
-    // -------------------------------------------------------------------------
-    // RUTUBE
-    // -------------------------------------------------------------------------
-    private fun parseRutubeVideo(o: JSONObject): Video? {
-        val id = o.optString("id", "").takeIf { it.length == 32 } ?: return null
-        val dur = o.optDouble("duration", 0.0)
-        if (dur <= 0.0) return null
-        val author = o.optJSONObject("author")
-        val aid = author?.opt("id")?.toString().orEmpty()
-        val aurl = author?.optString("site_url", "").orEmpty().ifBlank {
-            if (aid.isNotBlank()) "https://rutube.ru/channel/$aid/" else ""
-        }
-        return Video(
-            platform = "Rutube",
-            id = id,
-            url = "https://rutube.ru/video/$id/",
-            title = o.optString("title", "Без названия"),
-            channel = author?.optString("name", "").orEmpty(),
-            channelId = aid,
-            channelUrl = aurl,
-            channelAvatar = fixUrl(author?.optString("avatar_url", "")),
-            thumbnail = fixUrl(o.optString("thumbnail_url", "")),
-            duration = dur
-        )
-    }
-
-    private fun searchRutube(query: String, count: Int, page: Int, prefs: AppPrefs): List<Video> {
-        val url = "https://rutube.ru/api/search/video/".toHttpUrl().newBuilder()
-            .addQueryParameter("query", query)
-            .addQueryParameter("format", "json")
-            .addQueryParameter("adult", if (prefs.safeSearch) "false" else "true")
-            .addQueryParameter("language", prefs.lang)
-            .addQueryParameter("region", prefs.region)
-            .addQueryParameter("page", "1")
-            .build().toString()
-        val res = getJson(url)
-        val arr = res.optJSONArray("results") ?: return emptyList()
-        val all = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseRutubeVideo) }
-        val skip = (page - 1) * count
-        return all.drop(skip).take(count)
-    }
-
-    private fun resolveRutube(id: String, prefs: AppPrefs): StreamData {
-        val v = getJson("https://rutube.ru/api/play/options/$id/?format=json")
-        val m3u8 = v.optJSONObject("video_balancer")?.optString("m3u8", "").orEmpty()
-        if (m3u8.isBlank()) error("Rutube не предоставил поток")
-        val author = v.optJSONObject("author")
-        val aid = author?.opt("id")?.toString().orEmpty()
-        val captions = v.optJSONArray("captions")
-        var subUrl: String? = null
-        val subList = mutableListOf<SubtitleTrackOption>()
-        if (captions != null) {
-            for (i in 0 until captions.length()) {
-                val c = captions.optJSONObject(i) ?: continue
-                val u = fixUrl(c.optString("url", c.optString("file", "")))
-                val l = c.optString("lang", c.optString("language", ""))
-                if (u.isNotBlank()) {
-                    subList.add(SubtitleTrackOption("Субтитры ($l)", l, u))
-                    if (subUrl == null && l == prefs.subLang) subUrl = u
-                }
-            }
-        }
-        return StreamData(
-            hlsUrl = m3u8,
-            referer = "https://rutube.ru/",
-            subtitleUrl = subUrl,
-            subtitlesList = subList,
-            title = v.optString("title", "").ifBlank { null },
-            channel = author?.optString("name", "")?.ifBlank { null },
-            channelId = aid.ifBlank { null },
-            channelUrl = author?.optString("site_url", "")?.ifBlank {
-                if (aid.isNotBlank()) "https://rutube.ru/channel/$aid/" else null
-            },
-            channelAvatar = fixUrl(author?.optString("avatar_url", "")).ifBlank { null },
-            thumbnail = fixUrl(v.optString("thumbnail_url", "")).ifBlank { null },
-            description = v.optString("description", "").ifBlank { null },
-            duration = (v.optDouble("duration", 0.0).takeIf { !it.isNaN() } ?: 0.0).let { d ->
-                if (d > 36000.0) d / 1000.0 else d
-            }
-        )
-    }
-
-    // -------------------------------------------------------------------------
     // ANIME: YUMMYANIME (10,000+ titles) + ANILIBERTY + KODIK DIRECT HLS
     // -------------------------------------------------------------------------
     private fun yaniPoster(p: JSONObject?): String {
         if (p == null) return ""
-        return listOf("big", "medium", "fullsize", "small")
+        return listOf("medium", "big", "small", "fullsize")
             .firstNotNullOfOrNull { k -> p.optString(k, "").takeIf { it.isNotBlank() } }
             ?.let(::fixUrl).orEmpty()
     }
@@ -321,8 +230,8 @@ object Providers {
         val eps = r.optInt("episodes_total", 0).takeIf { it > 0 }
         val posterObj = r.optJSONObject("poster")
         val poster = anilibertyImg(
-            posterObj?.optJSONObject("optimized")?.optString("src", "")
-                ?.ifBlank { posterObj.optString("src", "") }
+            posterObj?.optJSONObject("optimized")?.let { it.optString("preview", "").ifBlank { it.optString("src", "") } }
+                .orEmpty().ifBlank { posterObj?.optString("src", "").orEmpty() }
         )
         val url = "https://aniliberty.top/anime/releases/release/$rid"
         val title = buildString {
@@ -344,7 +253,30 @@ object Providers {
         )
     }
 
-    suspend fun animeCatalog(sort: String = "top", page: Int = 1, count: Int = 24): List<Video> =
+    // Bound the cache and prevent repeat taps from starting duplicate downloads.
+    private val pageLocks = Array(32) { Mutex() }
+    private val pages = object : LinkedHashMap<String, CachedPair<List<Video>>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPair<List<Video>>>?) = size > 32
+    }
+    private suspend fun cachedPage(key: String, fetch: suspend () -> List<Video>): List<Video> =
+        pageLocks[key.hashCode() and 31].withLock {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val old = synchronized(pages) { pages[key] }
+            if (old != null && now - old.at < 300_000) return@withLock old.value
+            val items = try {
+                fetch().distinctBy { it.key }
+            } catch (e: java.io.IOException) {
+                if (old == null) throw e
+                return@withLock old.value
+            }
+            if (items.isNotEmpty()) synchronized(pages) { pages[key] = CachedPair(now, items) }
+            items
+        }
+
+    suspend fun animeCatalog(sort: String = "aniliberty", page: Int = 1, count: Int = 24): List<Video> =
+        cachedPage("catalog:$sort:$page:$count") { fetchCatalog(sort, page, count) }
+
+    private suspend fun fetchCatalog(sort: String, page: Int, count: Int): List<Video> =
         withContext(Dispatchers.IO) {
             val p = page.coerceAtLeast(1)
             val c = count.coerceIn(10, 40)
@@ -359,15 +291,8 @@ object Providers {
             val builder = "https://api.yani.tv/anime".toHttpUrl().newBuilder()
                 .addQueryParameter("offset", offset.toString())
                 .addQueryParameter("limit", c.toString())
-            when (sort) {
-                "views" -> builder.addQueryParameter("sort", "views")
-                "year" -> builder.addQueryParameter("sort", "year")
-                "ongoing" -> {
-                    builder.addQueryParameter("status", "ongoing")
-                    builder.addQueryParameter("sort", "views")
-                }
-                else -> builder.addQueryParameter("sort", "top")
-            }
+            builder.addQueryParameter("sort", "top")
+            if (sort == "ongoing" || sort == "released") builder.addQueryParameter("status",sort)
             val res = getJson(builder.build().toString())
             val arr = res.optJSONArray("response") ?: return@withContext emptyList()
             (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseYaniCard) }
@@ -386,7 +311,7 @@ object Providers {
                     .build().toString()
                 val arr = getJson(u).optJSONArray("response") ?: JSONArray()
                 (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseYaniCard) }
-            }.getOrDefault(emptyList())
+            }
         }
         val alJob = async(Dispatchers.IO) {
             runCatching {
@@ -397,13 +322,16 @@ object Providers {
                     .build().toString()
                 val arr = getJson(u).optJSONArray("data") ?: JSONArray()
                 (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseAniLibertyCard) }
-            }.getOrDefault(emptyList())
+            }
         }
         val seenIds = mutableSetOf<String>()
         val seenNames = mutableSetOf<String>()
         val out = mutableListOf<Video>()
         fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
-        for (card in yaniJob.await() + alJob.await()) {
+        val yani = yaniJob.await()
+        val liberty = alJob.await()
+        if (yani.isFailure && liberty.isFailure) error("Каталоги недоступны. Повторите поиск позже.")
+        for (card in liberty.getOrDefault(emptyList()) + yani.getOrDefault(emptyList())) {
             val nk = norm(card.channel)
             if (seenIds.add(card.id) && (nk.isEmpty() || seenNames.add(nk))) {
                 out.add(card)
@@ -412,15 +340,19 @@ object Providers {
         out
     }
 
-    private fun fetchYaniBundle(aid: String): Pair<JSONObject, List<JSONObject>> {
+    private suspend fun fetchYaniBundle(aid: String): Pair<JSONObject, List<JSONObject>> {
         val now = System.currentTimeMillis()
         yaniCache[aid]?.takeIf { now - it.at < 180_000 }?.let { return it.value }
-        val detail = getJson("https://api.yani.tv/anime/$aid").optJSONObject("response")
-            ?: error("Аниме не найдено")
-        val videosArr = runCatching {
-            getJson("https://api.yani.tv/anime/$aid/videos").optJSONArray("response")
-        }.getOrNull() ?: JSONArray()
-        val list = (0 until videosArr.length()).mapNotNull { videosArr.optJSONObject(it) }
+        val (detail, list) = coroutineScope {
+            val info = async(Dispatchers.IO) {
+                getJson("https://api.yani.tv/anime/$aid").optJSONObject("response") ?: error("Аниме не найдено")
+            }
+            val episodes = async(Dispatchers.IO) {
+                val arr = getJson("https://api.yani.tv/anime/$aid/videos").optJSONArray("response") ?: JSONArray()
+                (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+            }
+            info.await() to episodes.await()
+        }
         val pair = detail to list
         if (list.isNotEmpty()) {
             if (yaniCache.size > 24) yaniCache.clear()
@@ -617,7 +549,7 @@ object Providers {
         return Triple(levels, primary, "https://$host/")
     }
 
-    private fun resolveYani(id: String): StreamData {
+    private suspend fun resolveYani(id: String): StreamData {
         val rest = id.removePrefix("y")
         val parts = rest.split('_')
         val aid = parts.getOrNull(0).orEmpty()
@@ -703,12 +635,12 @@ object Providers {
         )
     }
 
-    private fun fetchAniLibertyRelease(rid: String): Pair<JSONObject, List<SeasonInfo>> {
+    private suspend fun fetchAniLibertyRelease(rid: String): Pair<JSONObject, List<SeasonInfo>> = coroutineScope {
         val now = System.currentTimeMillis()
-        alCache[rid]?.takeIf { now - it.at < 180_000 }?.let { return it.value }
-        val rel = getJson("https://aniliberty.top/api/v1/anime/releases/$rid")
+        alCache[rid]?.takeIf { now - it.at < 180_000 }?.let { return@coroutineScope it.value }
+        val release = async(Dispatchers.IO) { getJson("https://aniliberty.top/api/v1/anime/releases/$rid") }
         val seasons = runCatching {
-            val txt = getText("https://aniliberty.top/api/v1/anime/franchises/release/$rid")
+            val txt = getText("https://aniliberty.top/api/v1/anime/franchises/release/$rid", client = extrasClient)
             val arr = JSONArray(txt)
             val list = mutableListOf<SeasonInfo>()
             for (i in 0 until arr.length()) {
@@ -723,13 +655,13 @@ object Providers {
             }
             list
         }.getOrDefault(emptyList())
-        val pair = rel to seasons
+        val pair = release.await() to seasons
         if (alCache.size > 24) alCache.clear()
         alCache[rid] = CachedPair(now, pair)
-        return pair
+        pair
     }
 
-    private fun resolveAniLiberty(id: String): StreamData {
+    private suspend fun resolveAniLiberty(id: String): StreamData {
         val parts = id.split('_')
         val rid = parts.getOrNull(0).orEmpty()
         val wantedOrd = parts.getOrNull(1)?.toDoubleOrNull() ?: 0.0
@@ -808,286 +740,9 @@ object Providers {
         )
     }
 
-    // -------------------------------------------------------------------------
-    // YOUTUBE (Native Innertube JSON API — no yt-dlp needed on Android!)
-    // -------------------------------------------------------------------------
-    private fun postYouTube(endpoint: String, payload: JSONObject, cookie: String): JSONObject {
-        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val req = Request.Builder()
-            .url("https://www.youtube.com/youtubei/v1/$endpoint?prettyPrint=false")
-            .header("User-Agent", UA)
-            .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/")
-            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
-            .post(body)
-            .build()
-        httpClient.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) error("YouTube недоступен (${r.code})")
-            return JSONObject(r.body?.string().orEmpty())
-        }
-    }
-
-    private fun parseDurationText(raw: String): Double {
-        val parts = raw.trim().split(':').mapNotNull { it.toIntOrNull() }
-        return when (parts.size) {
-            3 -> (parts[0] * 3600 + parts[1] * 60 + parts[2]).toDouble()
-            2 -> (parts[0] * 60 + parts[1]).toDouble()
-            else -> 0.0
-        }
-    }
-
-    private fun searchYouTube(query: String, count: Int, page: Int, prefs: AppPrefs): List<Video> {
-        if (page > 1) return emptyList()
-        val ctx = JSONObject().put(
-            "client",
-            JSONObject()
-                .put("clientName", "WEB")
-                .put("clientVersion", "2.20250115.01.00")
-                .put("hl", prefs.lang)
-                .put("gl", prefs.region)
-        )
-        val res = postYouTube("search", JSONObject().put("context", ctx).put("query", query), prefs.ytCookie)
-        val out = mutableListOf<Video>()
-        fun walk(node: Any?) {
-            if (out.size >= count || node == null) return
-            when (node) {
-                is JSONObject -> {
-                    val vr = node.optJSONObject("videoRenderer")
-                    if (vr != null) {
-                        val vid = vr.optString("videoId", "")
-                        if (vid.length == 11) {
-                            val title = vr.optJSONObject("title")?.optJSONArray("runs")
-                                ?.optJSONObject(0)?.optString("text", "").orEmpty()
-                            val ownerRun = vr.optJSONObject("ownerText")?.optJSONArray("runs")?.optJSONObject(0)
-                            val ch = ownerRun?.optString("text", "").orEmpty()
-                            val cid = ownerRun?.optJSONObject("navigationEndpoint")
-                                ?.optJSONObject("browseEndpoint")?.optString("browseId", "").orEmpty()
-                            val durTxt = vr.optJSONObject("lengthText")?.optString("simpleText", "").orEmpty()
-                            val thumb = vr.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-                                ?.let { it.optJSONObject(it.length() - 1)?.optString("url", "") }.orEmpty()
-                            val dur = parseDurationText(durTxt)
-                            if (title.isNotBlank() && dur > 0) {
-                                out.add(
-                                    Video(
-                                        platform = "YouTube",
-                                        id = vid,
-                                        url = "https://www.youtube.com/watch?v=$vid",
-                                        title = title,
-                                        channel = ch,
-                                        channelId = cid,
-                                        channelUrl = if (cid.isNotBlank()) "https://www.youtube.com/channel/$cid" else "",
-                                        thumbnail = fixUrl(thumb),
-                                        duration = dur
-                                    )
-                                )
-                            }
-                        }
-                    } else {
-                        val keys = node.keys()
-                        while (keys.hasNext()) walk(node.opt(keys.next()))
-                    }
-                }
-                is JSONArray -> for (i in 0 until node.length()) walk(node.opt(i))
-            }
-        }
-        walk(res)
-        return out
-    }
-
-    private fun resolveYouTube(id: String, prefs: AppPrefs): StreamData {
-        val clients = listOf(
-            Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
-            Triple("IOS", "20.03.02", "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_2_1 like Mac OS X;)"),
-            Triple("ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip")
-        )
-        var bestJson: JSONObject? = null
-        var usedUa = UA
-        for ((name, ver, ua) in clients) {
-            val payload = JSONObject()
-                .put("videoId", id)
-                .put("contentCheckOk", true)
-                .put("racyCheckOk", !prefs.safeSearch)
-                .put(
-                    "context",
-                    JSONObject().put(
-                        "client",
-                        JSONObject()
-                            .put("clientName", name)
-                            .put("clientVersion", ver)
-                            .put("hl", prefs.lang)
-                            .put("gl", prefs.region)
-                    )
-                )
-            val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-            val req = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header("User-Agent", ua)
-                .apply { if (prefs.ytCookie.isNotBlank()) header("Cookie", prefs.ytCookie) }
-                .post(body)
-                .build()
-            val candidate = runCatching {
-                httpClient.newCall(req).execute().use { r ->
-                    if (r.isSuccessful) JSONObject(r.body?.string().orEmpty()) else null
-                }
-            }.getOrNull()
-            val sd = candidate?.optJSONObject("streamingData")
-            if (sd != null && (sd.has("hlsManifestUrl") || sd.has("adaptiveFormats") || sd.has("formats"))) {
-                bestJson = candidate
-                usedUa = ua
-                break
-            }
-        }
-        val root = bestJson ?: error("YouTube недоступен в текущей сети. Проверьте подключение или VPN.")
-        val sd = root.optJSONObject("streamingData") ?: error("Нет доступных потоков YouTube")
-        val vd = root.optJSONObject("videoDetails")
-
-        val hlsManifest = sd.optString("hlsManifestUrl", "").takeIf { it.startsWith("http") }
-        val adaptive = sd.optJSONArray("adaptiveFormats") ?: JSONArray()
-        val formats = sd.optJSONArray("formats") ?: JSONArray()
-
-        var bestAudio: String? = null
-        for (i in 0 until adaptive.length()) {
-            val f = adaptive.optJSONObject(i) ?: continue
-            val mime = f.optString("mimeType", "")
-            val u = f.optString("url", "")
-            if (mime.startsWith("audio/mp4") && u.startsWith("http")) {
-                bestAudio = u
-            }
-        }
-        val byHeight = linkedMapOf<Int, StreamOption>()
-        for (i in 0 until formats.length()) {
-            val f = formats.optJSONObject(i) ?: continue
-            val h = f.optInt("height", 0)
-            val u = f.optString("url", "")
-            if (h > 0 && u.startsWith("http")) byHeight[h] = StreamOption(h, u)
-        }
-        if (bestAudio != null) {
-            for (i in 0 until adaptive.length()) {
-                val f = adaptive.optJSONObject(i) ?: continue
-                val h = f.optInt("height", 0)
-                val mime = f.optString("mimeType", "")
-                val u = f.optString("url", "")
-                if (h > 0 && mime.startsWith("video/") && u.startsWith("http") && h !in byHeight) {
-                    byHeight[h] = StreamOption(h, u, audioUrl = bestAudio)
-                }
-            }
-        }
-        val streams = byHeight.values.sortedByDescending { it.height }
-
-        // Subtitles
-        val subList = mutableListOf<SubtitleTrackOption>()
-        var primarySub: String? = null
-        val capArr = root.optJSONObject("captions")
-            ?.optJSONObject("playerCaptionsTracklistRenderer")
-            ?.optJSONArray("captionTracks")
-        if (capArr != null) {
-            for (i in 0 until capArr.length()) {
-                val t = capArr.optJSONObject(i) ?: continue
-                val base = t.optString("baseUrl", "").takeIf { it.startsWith("http") } ?: continue
-                val langCode = t.optString("languageCode", "")
-                val vtt = if (base.contains("fmt=")) base else "$base&fmt=vtt"
-                subList.add(SubtitleTrackOption("YouTube ($langCode)", langCode, vtt))
-                if (primarySub == null && langCode.startsWith(prefs.subLang)) primarySub = vtt
-            }
-            if (primarySub == null && subList.isNotEmpty()) {
-                val first = subList.first()
-                val tr = "${first.url}&tlang=${prefs.subLang}"
-                primarySub = tr
-                subList.add(0, SubtitleTrackOption("Автоперевод (${prefs.subLang})", prefs.subLang, tr))
-            }
-        }
-
-        val thumb = vd?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-            ?.let { it.optJSONObject(it.length() - 1)?.optString("url", "") }.orEmpty()
-
-        return StreamData(
-            hlsUrl = hlsManifest,
-            streams = streams,
-            userAgent = usedUa,
-            cookieHeader = prefs.ytCookie.ifBlank { null },
-            subtitleUrl = primarySub,
-            subtitlesList = subList,
-            title = vd?.optString("title", "")?.ifBlank { null },
-            channel = vd?.optString("author", "")?.ifBlank { null },
-            channelId = vd?.optString("channelId", "")?.ifBlank { null },
-            channelUrl = vd?.optString("channelId", "")?.takeIf { it.isNotBlank() }
-                ?.let { "https://www.youtube.com/channel/$it" },
-            thumbnail = fixUrl(thumb).ifBlank { null },
-            description = vd?.optString("shortDescription", "")?.ifBlank { null },
-            duration = vd?.optString("lengthSeconds", "0")?.toDoubleOrNull() ?: 0.0
-        )
-    }
-
-    // -------------------------------------------------------------------------
-    // VK VIDEO
-    // -------------------------------------------------------------------------
-    private fun searchVk(query: String, count: Int, page: Int, prefs: AppPrefs): List<Video> {
-        if (page > 1) return emptyList()
-        val u = "https://vkvideo.ru/".toHttpUrl().newBuilder()
-            .addQueryParameter("q", query)
-            .build().toString()
-        val hdrs = mutableMapOf("Accept-Language" to "ru-RU,ru;q=0.9")
-        if (prefs.vkCookie.isNotBlank()) hdrs["Cookie"] = prefs.vkCookie
-        val html = getText(u, hdrs)
-        val out = mutableListOf<Video>()
-        val seen = mutableSetOf<String>()
-        val rx = Regex("""href="/video(-?\d+_\d+)"[^>]*?(?:title="([^"]+)")?""")
-        for (m in rx.findAll(html)) {
-            if (out.size >= count) break
-            val id = m.groupValues[1]
-            if (!seen.add(id)) continue
-            val title = m.groupValues[2].ifBlank { "VK Видео $id" }
-            out.add(
-                Video(
-                    platform = "VK Видео",
-                    id = id,
-                    url = "https://vkvideo.ru/video$id",
-                    title = title,
-                    channel = "VK Видео",
-                    channelId = id.substringBefore('_'),
-                    duration = 0.0
-                )
-            )
-        }
-        return out
-    }
-
-    private fun resolveVk(id: String, prefs: AppPrefs): StreamData {
-        val parts = id.split('_')
-        if (parts.size != 2) error("Некорректный ID VK Видео")
-        val extUrl = "https://vkvideo.ru/video_ext.php?oid=${parts[0]}&id=${parts[1]}&autoplay=0"
-        val hdrs = mutableMapOf("Referer" to "https://vkvideo.ru/")
-        if (prefs.vkCookie.isNotBlank()) hdrs["Cookie"] = prefs.vkCookie
-        val html = runCatching { getText(extUrl, hdrs) }.getOrDefault("")
-        fun unesc(s: String) = s.replace("\\/", "/").replace("\\u0026", "&")
-        val hls = Regex(""""hls"\s*:\s*"(https?:[^"]+)"""").find(html)?.groupValues?.get(1)?.let(::unesc)
-        val streams = listOf(1080, 720, 480, 360, 240).mapNotNull { h ->
-            Regex(""""url$h"\s*:\s*"(https?:[^"]+)"""").find(html)?.groupValues?.get(1)
-                ?.let { StreamOption(h, unesc(it)) }
-        }
-        val title = Regex(""""md_title"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
-        val author = Regex(""""md_author"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
-        return StreamData(
-            hlsUrl = hls,
-            streams = streams,
-            referer = "https://vkvideo.ru/",
-            cookieHeader = prefs.vkCookie.ifBlank { null },
-            title = title,
-            channel = author,
-            channelId = parts[0],
-            webFallbackUrl = if (hls == null && streams.isEmpty()) extUrl else null
-        )
-    }
-
-    // -------------------------------------------------------------------------
-    // RESOLVE STREAM, CHANNELS, SPONSORBLOCK & OPENSUBTITLES
-    // -------------------------------------------------------------------------
     suspend fun resolveStream(video: Video, prefs: AppPrefs): StreamData = withContext(Dispatchers.IO) {
         when (video.platform) {
-            "Rutube" -> resolveRutube(video.id, prefs)
             "Аниме" -> if (video.id.startsWith("y")) resolveYani(video.id) else resolveAniLiberty(video.id)
-            "YouTube" -> resolveYouTube(video.id, prefs)
-            "VK Видео" -> resolveVk(video.id, prefs)
             else -> error("Неизвестная платформа: ${video.platform}")
         }
     }
@@ -1169,64 +824,8 @@ object Providers {
                         )
                     }
                 }
-                "Rutube" -> {
-                    var cid = ref.id
-                    if (cid.isBlank() && ref.videoId.isNotBlank()) {
-                        cid = runCatching {
-                            getJson("https://rutube.ru/api/video/${ref.videoId}/?format=json")
-                                .optJSONObject("author")?.opt("id")?.toString().orEmpty()
-                        }.getOrDefault("")
-                    }
-                    if (cid.isBlank()) error("Не удалось определить ID канала Rutube")
-                    val profile = runCatching { getJson("https://rutube.ru/api/profile/user/$cid/?format=json") }.getOrNull()
-                    val list = getJson("https://rutube.ru/api/video/person/$cid/?format=json&page=$page&ordering=-created_ts")
-                    val arr = list.optJSONArray("results") ?: JSONArray()
-                    val videos = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseRutubeVideo) }
-                    ChannelPage(
-                        platform = "Rutube",
-                        id = cid,
-                        name = profile?.optString("name", ref.name)?.ifBlank { ref.name } ?: ref.name,
-                        url = "https://rutube.ru/channel/$cid/",
-                        avatar = fixUrl(profile?.optString("avatar_url", ref.avatar)),
-                        description = profile?.optString("description", "").orEmpty(),
-                        subscribers = profile?.optLong("subscribers_count", 0L)?.takeIf { it > 0 },
-                        totalVideos = list.optLong("count", videos.size.toLong()),
-                        videos = videos,
-                        hasMore = list.optBoolean("has_next", false)
-                    )
-                }
-                else -> {
-                    val found = searchPlatform(ref.platform, ref.name, AppPrefs(), page)
-                    ChannelPage(
-                        platform = ref.platform,
-                        id = ref.id,
-                        name = ref.name,
-                        url = ref.url,
-                        avatar = ref.avatar,
-                        description = "",
-                        videos = found,
-                        hasMore = false
-                    )
-                }
+                else -> error("Источник больше не поддерживается")
             }
-        }
-
-    suspend fun sponsorSegments(videoId: String, categories: List<String>): List<SkipSegment> =
-        withContext(Dispatchers.IO) {
-            if (videoId.length != 11 || categories.isEmpty()) return@withContext emptyList()
-            runCatching {
-                val cats = JSONArray(categories).toString()
-                val u = "https://sponsor.ajay.app/api/skipSegments".toHttpUrl().newBuilder()
-                    .addQueryParameter("videoID", videoId)
-                    .addQueryParameter("categories", cats)
-                    .build().toString()
-                val arr = JSONArray(getText(u))
-                (0 until arr.length()).mapNotNull { i ->
-                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                    val seg = o.optJSONArray("segment") ?: return@mapNotNull null
-                    SkipSegment(seg.optDouble(0), seg.optDouble(1), o.optString("category", "sponsor"))
-                }
-            }.getOrDefault(emptyList())
         }
 
     suspend fun searchOpenSubtitles(query: String, lang: String): List<SubtitleHit> =

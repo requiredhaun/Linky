@@ -1,63 +1,12 @@
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::Mutex,
-};
-
-#[derive(Clone, Debug)]
-pub enum CookieSource {
-    File(PathBuf),
-    Browser(String),
-}
+use std::{fs, path::PathBuf, sync::Mutex};
 
 pub struct Store {
     root: PathBuf,
     dir: Mutex<PathBuf>,
     db: Mutex<Connection>,
-}
-
-fn cookie_slug(platform: &str) -> Result<&'static str> {
-    match platform {
-        "YouTube" => Ok("youtube"),
-        "VK Видео" => Ok("vk"),
-        _ => bail!("Платформа не поддерживает cookies"),
-    }
-}
-
-fn cookie_prefix(platform: &str) -> Option<&'static str> {
-    match platform {
-        "YouTube" => Some("yt"),
-        "VK Видео" => Some("vk"),
-        _ => None,
-    }
-}
-
-fn valid_cookies_txt(text: &str) -> bool {
-    let mut has_entry = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with("# Netscape HTTP Cookie File")
-            || trimmed.starts_with("# HTTP Cookie File")
-        {
-            has_entry = true;
-            continue;
-        }
-        if trimmed.starts_with('#') && !trimmed.starts_with("#HttpOnly_") {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 7 {
-            has_entry = true;
-            break;
-        }
-    }
-    has_entry
 }
 
 impl Store {
@@ -73,7 +22,8 @@ impl Store {
         let db = Connection::open(dir.join("linky.sqlite"))?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS library(key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+        CREATE TABLE IF NOT EXISTS library(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS library_before_cinema AS SELECT * FROM library;",
         )?;
         Ok(Self {
             root,
@@ -86,14 +36,6 @@ impl Store {
         self.dir.lock().unwrap().clone()
     }
 
-    fn cookies_dir(&self) -> PathBuf {
-        self.data_dir().join("cookies")
-    }
-
-    fn cookie_file_path(&self, platform: &str) -> Result<PathBuf> {
-        Ok(self.cookies_dir().join(format!("{}.txt", cookie_slug(platform)?)))
-    }
-
     pub fn setting(&self, key: &str) -> Option<Value> {
         let db = self.db.lock().unwrap();
         let raw: String = db
@@ -104,12 +46,6 @@ impl Store {
             )
             .ok()?;
         serde_json::from_str(&raw).ok()
-    }
-
-    pub fn safe_search(&self) -> bool {
-        self.setting("safe")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
     }
 
     pub fn ffmpeg_override(&self) -> Option<PathBuf> {
@@ -127,61 +63,6 @@ impl Store {
         }
     }
 
-    pub fn cookie_arg(&self, platform: &str) -> Option<CookieSource> {
-        let prefix = cookie_prefix(platform)?;
-        let mode = self
-            .setting(&format!("{prefix}CookieMode"))
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_else(|| "none".into());
-        match mode.as_str() {
-            "file" => {
-                let path = self.cookie_file_path(platform).ok()?;
-                if path.is_file() && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
-                    Some(CookieSource::File(path))
-                } else {
-                    None
-                }
-            }
-            "browser" => {
-                let browser = self
-                    .setting(&format!("{prefix}CookieBrowser"))
-                    .and_then(|v| v.as_str().map(str::to_owned))?;
-                if matches!(browser.as_str(), "chrome" | "edge" | "firefox") {
-                    Some(CookieSource::Browser(browser))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn import_cookies_bytes(&self, platform: &str, bytes: &[u8]) -> Result<()> {
-        if bytes.is_empty() || bytes.len() > 10 * 1024 * 1024 {
-            bail!("Файл cookies пуст или превышает 10 МБ")
-        }
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| anyhow::anyhow!("Файл cookies.txt должен быть в кодировке UTF-8"))?;
-        if !valid_cookies_txt(text) {
-            bail!("Неверный формат файла. Ожидается Netscape cookies.txt")
-        }
-        let dir = self.cookies_dir();
-        fs::create_dir_all(&dir)?;
-        let target = self.cookie_file_path(platform)?;
-        let temp = target.with_extension("tmp");
-        fs::write(&temp, bytes)?;
-        fs::rename(temp, target)?;
-        Ok(())
-    }
-
-    fn remove_cookies(&self, platform: &str) -> Result<()> {
-        let target = self.cookie_file_path(platform)?;
-        if target.exists() {
-            let _ = fs::remove_file(target);
-        }
-        Ok(())
-    }
-
     fn move_to(&self, dir: PathBuf) -> Result<()> {
         let mut db = self.db.lock().unwrap();
         let new = dir.join("linky.sqlite");
@@ -190,22 +71,6 @@ impl Store {
         }
         db.execute("VACUUM INTO ?1", [new.to_string_lossy()])?;
         let copy = Connection::open(&new)?;
-        let old_dir = self.dir.lock().unwrap().clone();
-        let old_cookies = old_dir.join("cookies");
-        if old_cookies.is_dir() {
-            let new_cookies = dir.join("cookies");
-            let _ = fs::create_dir_all(&new_cookies);
-            if let Ok(entries) = fs::read_dir(&old_cookies) {
-                for entry in entries.flatten() {
-                    let src = entry.path();
-                    if src.is_file() {
-                        if let Some(name) = src.file_name() {
-                            let _ = fs::copy(&src, new_cookies.join(name));
-                        }
-                    }
-                }
-            }
-        }
         let location = self.root.join("location");
         let temp = self.root.join("location.tmp");
         fs::write(&temp, dir.to_string_lossy().as_bytes())?;
@@ -231,20 +96,6 @@ impl Store {
                 }
             }
         }
-        // Validate that saved file-mode cookies still exist locally on disk.
-        for (platform, prefix) in [("YouTube", "yt"), ("VK Видео", "vk")] {
-            let mode_key = format!("{prefix}CookieMode");
-            if state["prefs"][&mode_key] == "file" {
-                let exists = self
-                    .cookie_file_path(platform)
-                    .map(|p| p.is_file())
-                    .unwrap_or(false);
-                if !exists {
-                    state["prefs"][&mode_key] = json!("none");
-                    state["prefs"][format!("{prefix}CookieFile")] = json!("");
-                }
-            }
-        }
         Ok(state)
     }
 
@@ -255,7 +106,10 @@ impl Store {
             for (key, value) in obj {
                 if key == "prefs" {
                     tx.execute("DELETE FROM settings", [])?;
-                    for (k, v) in value.as_object().unwrap() {
+                    for (k, v) in value
+                        .as_object()
+                        .ok_or_else(|| anyhow::anyhow!("Повреждены настройки"))?
+                    {
                         tx.execute(
                             "INSERT INTO settings VALUES(?1,?2)",
                             params![k, v.to_string()],
@@ -278,6 +132,17 @@ impl Store {
 }
 
 #[tauri::command]
+pub fn clear_archive(store: tauri::State<Store>) -> Result<(), String> {
+    store
+        .db
+        .lock()
+        .unwrap()
+        .execute("DROP TABLE IF EXISTS library_before_cinema", [])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn load(store: tauri::State<Store>) -> Result<Value, String> {
     store.read().map_err(|e| e.to_string())
 }
@@ -285,62 +150,6 @@ pub fn load(store: tauri::State<Store>) -> Result<Value, String> {
 #[tauri::command]
 pub fn save(store: tauri::State<Store>, data: Value) -> Result<(), String> {
     store.write(data).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn cookie_import(
-    store: tauri::State<'_, Store>,
-    platform: String,
-) -> Result<Option<String>, String> {
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_title("Выберите файл cookies.txt")
-        .add_filter("Cookies (Netscape)", &["txt"])
-        .pick_file()
-        .await
-    else {
-        return Ok(None);
-    };
-    let name = file.file_name();
-    let bytes = file.read().await;
-    store
-        .import_cookies_bytes(&platform, &bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(Some(name))
-}
-
-#[tauri::command]
-pub fn cookie_clear(store: tauri::State<Store>, platform: String) -> Result<(), String> {
-    store.remove_cookies(&platform).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn cookie_browsers() -> Vec<String> {
-    let mut found = Vec::new();
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let local_path = Path::new(&local);
-        if local_path.join("Google").join("Chrome").join("User Data").is_dir() {
-            found.push("chrome".into());
-        }
-        if local_path
-            .join("Microsoft")
-            .join("Edge")
-            .join("User Data")
-            .is_dir()
-        {
-            found.push("edge".into());
-        }
-    }
-    if let Ok(roaming) = std::env::var("APPDATA") {
-        if Path::new(&roaming)
-            .join("Mozilla")
-            .join("Firefox")
-            .join("Profiles")
-            .is_dir()
-        {
-            found.push("firefox".into());
-        }
-    }
-    found
 }
 
 #[tauri::command]

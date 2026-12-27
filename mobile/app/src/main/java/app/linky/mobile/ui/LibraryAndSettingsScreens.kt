@@ -95,7 +95,7 @@ fun LibraryScreen(
         when (tab) {
             "playlists" -> {
                 if (state.playlists.isEmpty()) {
-                    EmptyHint("Создайте первый смешанный плейлист из видео с любых платформ")
+                    EmptyHint("Сохраните любимые серии в плейлист")
                 } else {
                     LazyColumn(
                         contentPadding = PaddingValues(bottom = 110.dp),
@@ -412,8 +412,7 @@ fun SettingsScreen(state: LinkyState) {
 
     val sections = listOf(
         "playback" to "Воспроизведение",
-        "search" to "Поиск и платформы",
-        "cookies" to "Аккаунты и cookies",
+        "search" to "Поиск",
         "ui" to "Интерфейс",
         "storage" to "Хранилище",
         "updates" to "Обновления",
@@ -497,7 +496,7 @@ fun SettingsScreen(state: LinkyState) {
                         ) { v -> state.updatePrefs { it.copy(subLang = v) } }
                     }
                     item {
-                        SettingSwitchRow("SponsorBlock и пропуск OP/ED", p.sponsorBlock) { v ->
+                        SettingSwitchRow("Пропуск опенингов и эндингов", p.sponsorBlock) { v ->
                             state.updatePrefs { it.copy(sponsorBlock = v) }
                         }
                     }
@@ -522,30 +521,8 @@ fun SettingsScreen(state: LinkyState) {
                 }
                 "search" -> {
                     item {
-                        Text("Включённые источники", style = MaterialTheme.typography.labelMedium, color = LinkyColors.Mint)
-                    }
-                    listOf("YouTube", "Rutube", "VK Видео", "Аниме").forEach { plat ->
-                        item {
-                            val on = plat in p.enabledPlatforms
-                            SettingSwitchRow(plat, on) { checked ->
-                                state.updatePrefs { cur ->
-                                    val next = if (checked) (cur.enabledPlatforms + plat).distinct()
-                                    else cur.enabledPlatforms.filter { it != plat }.ifEmpty { listOf(plat) }
-                                    cur.copy(enabledPlatforms = next)
-                                }
-                            }
-                        }
-                    }
-                    item {
                         SettingChoiceRow(
-                            "Порядок смешивания",
-                            listOf("Чередовать", "По релевантности", "Сначала выбранная"),
-                            p.mixMode
-                        ) { v -> state.updatePrefs { it.copy(mixMode = v) } }
-                    }
-                    item {
-                        SettingChoiceRow(
-                            "Результатов на платформу",
+                            "Тайтлов на страницу",
                             listOf("10", "20", "30"),
                             p.resultsPerPlatform.toString()
                         ) { v -> state.updatePrefs { it.copy(resultsPerPlatform = v.toIntOrNull() ?: 20) } }
@@ -566,28 +543,6 @@ fun SettingsScreen(state: LinkyState) {
                             colors = ButtonDefaults.buttonColors(containerColor = LinkyColors.Control, contentColor = LinkyColors.Text),
                             shape = RoundedCornerShape(8.dp)
                         ) { Text("Очистить историю поиска") }
-                    }
-                }
-                "cookies" -> {
-                    item {
-                        Text(
-                            "Cookies нужны для видео с возрастным ограничением или закрытых записей VK. Хранятся только локально в SQLite и никогда не экспортируются.",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    }
-                    item {
-                        CookieEditorCard(
-                            title = "YouTube",
-                            current = p.ytCookie,
-                            onSave = { v -> state.updatePrefs { it.copy(ytCookie = v) } }
-                        )
-                    }
-                    item {
-                        CookieEditorCard(
-                            title = "VK Видео",
-                            current = p.vkCookie,
-                            onSave = { v -> state.updatePrefs { it.copy(vkCookie = v) } }
-                        )
                     }
                 }
                 "ui" -> {
@@ -753,7 +708,7 @@ fun SettingsScreen(state: LinkyState) {
                             Text("Linky", style = MaterialTheme.typography.headlineLarge, color = LinkyColors.Mint)
                             Spacer(Modifier.height(4.dp))
                             Text("Версия ${BuildConfig.VERSION_NAME} (Android)", style = MaterialTheme.typography.bodyLarge)
-                            Text("Локальный видеоклиент без рекламы: YouTube, Rutube, VK Видео и Аниме.", style = MaterialTheme.typography.bodyMedium)
+                            Text("Аниме без регистрации.", style = MaterialTheme.typography.bodyMedium)
                             Spacer(Modifier.height(12.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
@@ -859,52 +814,6 @@ private fun SettingChoiceRow(
         ) {
             options.forEach { opt ->
                 LinkyChip("$opt$suffix", selected = opt == selected, onClick = { onSelect(opt) })
-            }
-        }
-    }
-}
-
-@Composable
-private fun CookieEditorCard(title: String, current: String, onSave: (String) -> Unit) {
-    var draft by remember(current) { mutableStateOf(current) }
-    val connected = current.isNotBlank()
-    SettingCard {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(
-                if (connected) "Подключено" else "Не подключено",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (connected) LinkyColors.Mint else LinkyColors.Muted
-            )
-        }
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = draft,
-            onValueChange = { draft = it },
-            placeholder = { Text("Вставьте строку Cookie (например, remixsid=...)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = LinkyColors.Mint,
-                unfocusedBorderColor = LinkyColors.Line,
-                focusedTextColor = LinkyColors.Text,
-                unfocusedTextColor = LinkyColors.Text
-            )
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = { onSave(draft.trim()) },
-                colors = ButtonDefaults.buttonColors(containerColor = LinkyColors.Mint, contentColor = LinkyColors.Base),
-                shape = RoundedCornerShape(8.dp)
-            ) { Text("Применить", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-            if (connected) {
-                Button(
-                    onClick = { draft = ""; onSave("") },
-                    colors = ButtonDefaults.buttonColors(containerColor = LinkyColors.Control, contentColor = LinkyColors.Danger),
-                    shape = RoundedCornerShape(8.dp)
-                ) { Text("Отключить", fontSize = 12.sp) }
             }
         }
     }

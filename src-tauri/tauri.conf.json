@@ -1,6 +1,6 @@
 {
   "productName": "Linky",
-  "version": "0.4.1",
+  "version": "0.5.2",
   "identifier": "app.linky.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -29,7 +29,7 @@
     "active": true,
     "targets": ["nsis"],
     "icon": ["icons/icon.ico"],
-    "resources": ["bin/*.exe", "bin/*.dll"],
+    "resources": ["bin/ffmpeg.exe", "bin/whisper-cli.exe", "bin/*.dll"],
     "windows": {
       "nsis": {
         "languages": ["Russian"],

@@ -28,11 +28,6 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="https" android:host="youtu.be" />
-                <data android:scheme="https" android:host="www.youtube.com" />
-                <data android:scheme="https" android:host="m.youtube.com" />
-                <data android:scheme="https" android:host="rutube.ru" />
-                <data android:scheme="https" android:host="vkvideo.ru" />
                 <data android:scheme="https" android:host="site.yummyani.me" />
                 <data android:scheme="https" android:host="aniliberty.top" />
             </intent-filter>

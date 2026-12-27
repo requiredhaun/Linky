@@ -50,12 +50,13 @@ fun HomeScreen(
 
     LaunchedEffect(Unit) {
         loadingTrending = true
-        trendingAnime = runCatching { Providers.animeCatalog("top", 1, 12) }.getOrDefault(emptyList())
+        trendingAnime = runCatching { Providers.animeCatalog("aniliberty", 1, 24) }.getOrDefault(emptyList()).take(12)
         loadingTrending = false
     }
 
     val continueList = remember(state.history) {
-        state.history.filter { it.position > 5.0 && (it.video.duration <= 0 || it.position < it.video.duration - 15.0) }.take(8)
+        state.history.distinctBy { it.video.channelId.ifBlank { it.video.key } }
+            .filter { it.position > 5.0 && (it.video.duration <= 0 || it.position < it.video.duration - 15.0) }.take(8)
     }
 
     LazyColumn(
@@ -78,28 +79,7 @@ fun HomeScreen(
                         .size(width = 210.dp, height = 190.dp)
                 )
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        "ВИДЕО БЕЗ РЕКЛАМЫ",
-                        fontFamily = UnboundedFamily,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = LinkyColors.Soft,
-                        letterSpacing = 1.6.sp
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = buildAnnotatedString {
-                            append("Все видео\nв ")
-                            withStyle(SpanStyle(color = LinkyColors.Mint)) { append("Linky") }
-                        },
-                        style = MaterialTheme.typography.displayLarge
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "YouTube, Rutube, VK Видео и 10 000+ аниме без рекламы и аккаунтов.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.fillMaxWidth(0.86f)
-                    )
+                    Text("Смотреть аниме", style = MaterialTheme.typography.displayLarge)
                     Spacer(Modifier.height(18.dp))
                     LinkySearchBar(
                         value = query,
@@ -111,8 +91,8 @@ fun HomeScreen(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        LinkyChip("Каталог Аниме", selected = true, onClick = onOpenAnimeCatalog)
-                        listOf("Наруто", "Подкаст", "Игры", "Музыка", "Технологии").forEach { topic ->
+                        LinkyChip("Каталог", selected = true, onClick = onOpenAnimeCatalog)
+                        listOf("Наруто", "Ван-Пис", "Фрирен").forEach { topic ->
                             LinkyChip(topic, selected = false, onClick = { onSearch(topic) })
                         }
                     }
@@ -143,7 +123,7 @@ fun HomeScreen(
         }
 
         // Continue watching
-        if (continueList.isNotEmpty()) {
+        if (state.prefs.rememberPosition && continueList.isNotEmpty()) {
             item {
                 Column(modifier = Modifier.padding(horizontal = 18.dp)) {
                     SectionHeading("Продолжить", "просмотр")
@@ -169,12 +149,14 @@ fun HomeScreen(
         // Popular Anime strip
         item {
             Column(modifier = Modifier.padding(horizontal = 18.dp)) {
-                SectionHeading("Популярное", "аниме", actionLabel = "Каталог →", onAction = onOpenAnimeCatalog)
+                SectionHeading("Новое", "на AniLiberty", actionLabel = "Каталог →", onAction = onOpenAnimeCatalog)
                 Spacer(Modifier.height(12.dp))
                 if (loadingTrending) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         items(4) { SkeletonBox(Modifier.size(width = 132.dp, height = 190.dp)) }
                     }
+                } else if (trendingAnime.isEmpty()) {
+                    LinkyChip("Открыть другие подборки", false, onClick = onOpenAnimeCatalog)
                 } else {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         items(trendingAnime, key = { it.key }) { anime ->
@@ -279,10 +261,12 @@ fun SearchScreen(
     var notice by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
-
+    var generation by remember { mutableIntStateOf(0) }
     fun runSearch(q: String, flt: String, p: Int, append: Boolean) {
         val clean = q.trim()
         if (clean.isBlank()) return
+        if (append && (loadingMore || loading || !hasMore)) return
+        val current = ++generation
         scope.launch {
             if (append) loadingMore = true else {
                 loading = true
@@ -291,6 +275,7 @@ fun SearchScreen(
                 state.recordSearch(clean)
             }
             val (items, errs) = Providers.searchAll(clean, state.prefs, flt, p)
+            if (generation != current) return@launch
             if (append) {
                 val existing = results.map { it.key }.toSet()
                 val fresh = items.filter { it.key !in existing }
@@ -308,7 +293,15 @@ fun SearchScreen(
     }
 
     LaunchedEffect(activeQuery, filter) {
-        if (activeQuery.isNotBlank()) runSearch(activeQuery, filter, 1, false)
+        if (activeQuery.isNotBlank()) {
+            runSearch(activeQuery, filter, 1, false)
+        } else {
+            generation++
+            results = emptyList()
+            notice = ""
+            loading = false
+            loadingMore = false
+        }
     }
 
     // Infinite scroll trigger
@@ -334,21 +327,9 @@ fun SearchScreen(
         LinkySearchBar(
             value = input,
             onValueChange = { input = it },
-            onSubmit = { activeQuery = input.trim() }
+            onSubmit = { if (input.trim() == activeQuery) runSearch(activeQuery, filter, 1, false) else activeQuery = input.trim() }
         )
         Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("Все", "Rutube", "Аниме", "YouTube", "VK Видео").forEach { plat ->
-                LinkyChip(
-                    label = plat,
-                    selected = filter == plat,
-                    onClick = { filter = plat }
-                )
-            }
-        }
         if (notice.isNotBlank()) {
             Spacer(Modifier.height(8.dp))
             Text(

@@ -1,5 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
-export const sources = ["YouTube", "Rutube", "VK Видео", "Аниме"];
+export const sources = ["Аниме"];
 export type Video = {
   id: string;
   platform: string;
@@ -52,9 +52,7 @@ export type SubtitleHit = {
 };
 export type Entry = { video: Video; time: number; position: number };
 export type List = { id: string; title: string; items: Video[] };
-export type CookieMode = "none" | "file" | "browser";
-export type CookieBrowser = "chrome" | "edge" | "firefox";
-export type ToastAction = "appUpdate" | "update" | "cookies";
+export type ToastAction = "appUpdate";
 export type Toast = {
   id: string;
   message: string;
@@ -108,20 +106,13 @@ export const defaults = {
   sponsorTypes: ["sponsor", "selfpromo", "intro", "outro"],
   animeMigrated: true,
   enabled: [...sources],
-  mix: "Чередовать",
-  first: "YouTube",
+  first: "Аниме",
   limit: 20,
   region: "RU",
   lang: "ru",
   safe: true,
   record: true,
   suggest: true,
-  ytCookieMode: "none" as CookieMode,
-  ytCookieBrowser: "chrome" as CookieBrowser,
-  ytCookieFile: "",
-  vkCookieMode: "none" as CookieMode,
-  vkCookieBrowser: "chrome" as CookieBrowser,
-  vkCookieFile: "",
   zoom: 100,
   glow: true,
   dots: true,
@@ -134,9 +125,7 @@ export const defaults = {
   uiLang: "ru",
   cacheSize: 500,
   days: 0,
-  auto: false,
   autoAppUpdate: true,
-  channel: "stable",
   ffmpegPath: "",
   keys: [
     "Ctrl+T",
@@ -238,13 +227,7 @@ export function resumeToast(id: string) {
 }
 
 export function notify(msg: string, err = false, action?: ToastAction) {
-  const inferred: ToastAction | undefined =
-    action ??
-    (err && msg.includes("yt-dlp")
-      ? "update"
-      : err && (msg.includes("cookies") || msg.includes("Аккаунты"))
-        ? "cookies"
-        : undefined);
+  const inferred = action;
   const duplicate = ui.toasts.find(
     (t) => t.message === msg && t.error === err,
   );
@@ -265,17 +248,10 @@ export function notify(msg: string, err = false, action?: ToastAction) {
   if (!err) scheduleToast(id, 4600);
 }
 
-export function connectedAccountsCount() {
-  let n = 0;
-  if (db.prefs.ytCookieMode !== "none") n++;
-  if (db.prefs.vkCookieMode !== "none") n++;
-  return n;
-}
-
 export function channelFromVideo(v: Video): ChannelRef {
   return {
     platform: v.platform,
-    id: v.channel_id || (v.platform === "VK Видео" ? v.id.split("_")[0] : ""),
+    id: v.channel_id || v.id.split("_")[0],
     name: v.channel || v.platform,
     url: v.channel_url || "",
     avatar: v.channel_avatar || "",
@@ -325,8 +301,7 @@ export function fetchChannel(
   const cacheId = JSON.stringify([
     ref.platform,
     ref.id,
-    ref.url || "",
-    ref.videoId || "",
+    ref.id ? "" : ref.videoId || ref.url || "",
     page,
     tab,
     db.prefs.safe,
@@ -374,12 +349,17 @@ export async function init() {
     ui.path = saved.path;
     const { path, prefs, tabs, active, ...library } = saved;
     Object.assign(db, library);
-    Object.assign(db.prefs, prefs);
-    if (!prefs || !("animeMigrated" in prefs)) {
-      if (!db.prefs.enabled.includes("Аниме")) db.prefs.enabled.push("Аниме");
-      db.prefs.sponsor = true;
-      db.prefs.animeMigrated = true;
+    for (const k of Object.keys(defaults)) {
+      if (prefs && Object.hasOwn(prefs, k)) Object.assign(db.prefs, { [k]: prefs[k as keyof typeof prefs] });
     }
+    db.prefs.enabled = [...sources];
+    db.prefs.first = "Аниме";
+    const anime = (v: {platform:string}) => v?.platform === "Аниме";
+    db.history = db.history.filter(e => anime(e.video));
+    db.channels = db.channels.filter(anime);
+    db.likes = db.likes.filter(anime);
+    db.lists = db.lists.filter(l => !l.items.length || l.items.some(anime));
+    for (const l of db.lists) l.items = l.items.filter(anime);
     if (!prefs || !("sttTurboMigrated" in prefs)) {
       if (!db.prefs.sttModel || db.prefs.sttModel === "ru") {
         db.prefs.sttModel = "turbo";
@@ -393,19 +373,28 @@ export async function init() {
     }
     if (!db.prefs.keepVolume) db.prefs.volume = defaults.volume;
     if (db.prefs.restore && tabs?.length) {
-      db.tabs = tabs;
-      db.active = tabs.find((t) => t.id === active)?.id ?? tabs[0].id;
+      db.tabs = tabs.filter(t => t.pages?.length).map(t => ({
+        ...t, index: Math.max(0, Math.min(t.index, t.pages.length - 1)),
+        pages: t.pages.map((p): Page =>
+          (p.kind === "Видео" && !anime(p.video!)) ||
+          (p.kind === "Канал" && !anime(p.channel!)) ||
+          (p.kind === "Плейлист" && !db.lists.some(l => l.id === p.list))
+          ? {kind:"Главная"} : p)
+      }));
+      if (!db.tabs.length) db.tabs.push(newTab());
+      db.active = db.tabs.find(t => t.id === active)?.id ?? db.tabs[0].id;
     }
     trimHistory();
     ui.ready = true;
-    if (db.prefs.auto) void update(true);
-    if (db.prefs.autoAppUpdate) void checkAppUpdate(true);
+    if (db.prefs.autoAppUpdate) setTimeout(() => {
+      if (db.prefs.autoAppUpdate && ui.playerPaused) void checkAppUpdate(true);
+    }, 15_000);
   } catch {
     notify("Не удалось прочитать локальную базу. Перезапустите Linky.", true);
   }
 }
 let pending = Promise.resolve();
-export function persist(data = $state.snapshot(db)) {
+export function persist(data: Partial<typeof db> = $state.snapshot(db)) {
   if (!ui.ready) return pending;
   pending = pending
     .then(() => invoke<void>("save", { data }))
@@ -467,19 +456,6 @@ export async function installAppUpdate() {
   }
 }
 
-export async function update(silent = false) {
-  try {
-    const msg = await invoke<string>("update", { channel: db.prefs.channel });
-    if (!silent || msg.includes("обновлён")) notify(msg);
-  } catch {
-    notify(
-      "Не удалось обновить yt-dlp. Проверьте сеть и повторите позже.",
-      true,
-      "update",
-    );
-  }
-}
-let verification = { until: 0, message: "" };
 const cache = new Map<string, { expires: number; task: Promise<Video[]> }>();
 export function clearSearchCache() {
   cache.clear();
@@ -493,8 +469,7 @@ export function lookup(
   interactive = false,
   page = 1,
 ) {
-  const { lang, region, safe, ytCookieMode, vkCookieMode } = db.prefs;
-  const authKey = platform === "YouTube" ? ytCookieMode : vkCookieMode;
+  const {lang, region, safe} = db.prefs;
   const id = JSON.stringify([
     platform,
     query.trim(),
@@ -502,16 +477,12 @@ export function lookup(
     lang,
     region,
     safe,
-    authKey,
     page,
   ]);
   const existing = cache.get(id);
   if (!refresh && existing && existing.expires > Date.now())
     return existing.task;
-  const vkSearch = platform === "VK Видео" && !/^https?:/.test(query);
-  if (vkSearch && !interactive && verification.until > Date.now())
-    return Promise.reject(verification.message);
-  const task = invoke<Video[]>(interactive ? "vk_retry" : "search", {
+  const task = invoke<Video[]>("search", {
     platform,
     query,
     count,
@@ -525,14 +496,9 @@ export function lookup(
   };
   task.then(
     (items) => {
-      if (vkSearch) verification.until = 0;
       if (!items.length) clear();
     },
-    (e) => {
-      clear();
-      if (vkSearch && String(e).includes("проверк"))
-        verification = { until: Date.now() + 120000, message: String(e) };
-    },
+    clear,
   );
   if (cache.size > 40) cache.delete(cache.keys().next().value!);
   return task;
@@ -543,8 +509,11 @@ export function like(v: Video) {
   else db.likes.splice(i, 1);
 }
 export const original = (v: Video) =>
+  v.id.startsWith("y") && v.channel_url?.startsWith("https://site.yummyani.me/catalog/item/")
+  ? openExternal(v.channel_url)
+  :
   invoke("original", { platform: v.platform, id: v.id }).catch(() =>
     notify("Ошибка открытия ссылки", true),
   );
-export const position = (v: Video) =>
-  db.history.find((e) => key(e.video) === key(v))?.position ?? 0;
+const positions = $derived(new Map(db.history.map(e => [key(e.video), e.position])));
+export const position = (v: Video) => positions.get(key(v)) ?? 0;

@@ -40,7 +40,7 @@ fun AnimeCatalogScreen(
     onOpenAnime: (ChannelRef) -> Unit,
     onSearchAnime: (String) -> Unit
 ) {
-    var sort by remember { mutableStateOf("top") }
+    var sort by remember { mutableStateOf("aniliberty") }
     var search by remember { mutableStateOf("") }
     var items by remember { mutableStateOf<List<Video>>(emptyList()) }
     var page by remember { mutableIntStateOf(1) }
@@ -50,10 +50,15 @@ fun AnimeCatalogScreen(
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
 
+    var generation by remember { mutableIntStateOf(0) }
     fun load(p: Int, append: Boolean) {
+        if (append && (loading || loadingMore)) return
+        val current = ++generation
+        val category = sort
         scope.launch {
             if (append) loadingMore = true else loading = true
-            val fetched = runCatching { Providers.animeCatalog(sort, p, 24) }.getOrDefault(emptyList())
+            val fetched = runCatching { Providers.animeCatalog(category, p, 24) }.getOrDefault(emptyList())
+            if (generation != current) return@launch
             if (append) {
                 val seen = items.map { it.key }.toSet()
                 val fresh = fetched.filter { it.key !in seen }
@@ -92,7 +97,7 @@ fun AnimeCatalogScreen(
             value = search,
             onValueChange = { search = it },
             onSubmit = { if (search.isNotBlank()) onSearchAnime(search) },
-            placeholder = "Поиск по 10 000+ аниме…"
+            placeholder = "Найти аниме…"
         )
         Spacer(Modifier.height(10.dp))
         Row(
@@ -101,9 +106,8 @@ fun AnimeCatalogScreen(
         ) {
             listOf(
                 "top" to "Топ",
-                "views" to "Популярные",
                 "ongoing" to "Онгоинги",
-                "year" to "Новые",
+                "released" to "Завершённые",
                 "aniliberty" to "AniLiberty"
             ).forEach { (id, label) ->
                 LinkyChip(label, selected = sort == id, onClick = { sort = id })

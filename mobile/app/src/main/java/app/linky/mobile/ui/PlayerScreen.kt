@@ -157,7 +157,10 @@ fun PlayerScreen(
 
     // Create ExoPlayer once for this PlayerScreen instance
     val exoPlayer = remember {
-        ExoPlayer.Builder(context).build().apply {
+        val buffers = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(20000, 50000, 1000, 3000)
+            .build()
+        ExoPlayer.Builder(context).setLoadControl(buffers).build().apply {
             playWhenReady = true
             playbackParameters = PlaybackParameters(playbackSpeed)
         }
@@ -174,21 +177,20 @@ fun PlayerScreen(
             .setUserAgent(ua)
             .setDefaultRequestProperties(headers)
 
-        val targetHeight = qualityPref.removeSuffix("p").toIntOrNull()
+        val estimate = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+            .getSingletonInstance(context).bitrateEstimate
+        val targetHeight = qualityPref.removeSuffix("p").toIntOrNull() ?: when {
+            estimate < 1_000_000 -> 360
+            estimate < 3_000_000 -> 480
+            estimate < 6_000_000 -> 720
+            else -> 1080
+        }
+        fun best(options: List<StreamOption>): StreamOption? =
+            options.filter { it.height <= targetHeight }.maxByOrNull { it.height }
+                ?: options.minByOrNull { it.height }
+        val chosenHls = best(sd.hlsLevels)
+        val chosenDirect = best(sd.streams)
 
-        val chosenHls: StreamOption? = if (sd.hlsLevels.isNotEmpty()) {
-            if (targetHeight != null) {
-                sd.hlsLevels.filter { it.height <= targetHeight }.maxByOrNull { it.height }
-                    ?: sd.hlsLevels.minByOrNull { it.height }
-            } else sd.hlsLevels.maxByOrNull { it.height }
-        } else null
-
-        val chosenDirect: StreamOption? = if (sd.streams.isNotEmpty()) {
-            if (targetHeight != null) {
-                sd.streams.filter { it.height <= targetHeight }.maxByOrNull { it.height }
-                    ?: sd.streams.minByOrNull { it.height }
-            } else sd.streams.maxByOrNull { it.height }
-        } else null
 
         val mediaSource = when {
             chosenHls != null -> HlsMediaSource.Factory(dataSourceFactory)
@@ -210,11 +212,9 @@ fun PlayerScreen(
         }
 
         if (mediaSource != null) {
-            exoPlayer.setMediaSource(mediaSource)
+            val startMs = (seekSec?.takeIf { it > 1.0 }?.times(1000))?.toLong() ?: 0L
+            exoPlayer.setMediaSource(mediaSource, startMs)
             exoPlayer.prepare()
-            if (seekSec != null && seekSec > 1.0) {
-                exoPlayer.seekTo((seekSec * 1000.0).toLong())
-            }
             exoPlayer.playWhenReady = true
             exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
             exoPlayer.volume = if (muted) 0f else 1f
@@ -252,12 +252,7 @@ fun PlayerScreen(
                     loadIntoPlayer(sd, selectedQuality, resumePositionPending)
                 }
 
-                // Collect skip segments (OP/ED + SponsorBlock for YouTube)
-                val segs = sd.skipSegments.toMutableList()
-                if (state.prefs.sponsorBlock && enriched.platform == "YouTube") {
-                    segs.addAll(Providers.sponsorSegments(enriched.id, state.prefs.sponsorCategories))
-                }
-                skipSegments = segs
+                skipSegments = sd.skipSegments
 
                 // Auto-load subtitle track if available & enabled
                 val autoSub = sd.subtitleUrl

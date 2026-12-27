@@ -32,7 +32,7 @@ data class Video(
 
     companion object {
         fun fromJson(o: JSONObject): Video = Video(
-            platform = o.optString("platform", "Rutube"),
+            platform = o.optString("platform", ""),
             id = o.optString("id", ""),
             url = o.optString("url", ""),
             title = o.optString("title", ""),
@@ -67,7 +67,7 @@ data class ChannelRef(
 
     companion object {
         fun fromJson(o: JSONObject): ChannelRef = ChannelRef(
-            platform = o.optString("platform", "Rutube"),
+            platform = o.optString("platform", ""),
             id = o.optString("id", ""),
             name = o.optString("name", ""),
             url = o.optString("url", ""),
@@ -78,7 +78,7 @@ data class ChannelRef(
         fun fromVideo(v: Video): ChannelRef = ChannelRef(
             platform = v.platform,
             id = v.channelId.ifBlank {
-                if (v.platform == "VK Видео") v.id.substringBefore("_") else ""
+                v.id.substringBefore("_")
             },
             name = v.channel.ifBlank { v.platform },
             url = v.channelUrl,
@@ -236,17 +236,15 @@ data class AppPrefs(
     val sponsorBlock: Boolean = true,
     val sponsorAutoSkip: Boolean = true,
     val sponsorCategories: List<String> = listOf("sponsor", "selfpromo", "intro", "outro"),
-    val enabledPlatforms: List<String> = listOf("YouTube", "Rutube", "VK Видео", "Аниме"),
+    val enabledPlatforms: List<String> = listOf("Аниме"),
     val mixMode: String = "Чередовать",
-    val firstPlatform: String = "YouTube",
+    val firstPlatform: String = "Аниме",
     val resultsPerPlatform: Int = 20,
     val region: String = "RU",
     val lang: String = "ru",
     val safeSearch: Boolean = true,
     val saveSearchHistory: Boolean = true,
     val suggestions: Boolean = true,
-    val ytCookie: String = "",
-    val vkCookie: String = "",
     val glow: Boolean = true,
     val dots: Boolean = true,
     val ecoMode: Boolean = false,

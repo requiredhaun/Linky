@@ -8,6 +8,7 @@ installer/target/
 installer/gen/
 installer/payload.zip
 mobile/.gradle/
+mobile/.kotlin/
 mobile/build/
 mobile/app/build/
 mobile/local.properties

@@ -66,7 +66,7 @@ fun HalftoneWaveCanvas(
     modifier: Modifier = Modifier
 ) {
     if (!enabled) return
-    val phase = if (animate) {
+    val phaseState = if (animate) {
         val transition = rememberInfiniteTransition(label = "halftone")
         transition.animateFloat(
             initialValue = 0f,
@@ -76,10 +76,11 @@ fun HalftoneWaveCanvas(
                 repeatMode = RepeatMode.Restart
             ),
             label = "phase"
-        ).value
-    } else 0.7f
+        )
+    } else null
 
     Canvas(modifier = modifier) {
+        val phase = phaseState?.value ?: 0.7f
         val step = 11.dp.toPx()
         var y = step
         while (y < size.height) {
@@ -109,7 +110,7 @@ fun LinkySearchBar(
     value: String,
     onValueChange: (String) -> Unit,
     onSubmit: () -> Unit,
-    placeholder: String = "Поиск видео, аниме или ссылка…",
+    placeholder: String = "Название аниме или ссылка…",
     modifier: Modifier = Modifier
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current

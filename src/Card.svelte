@@ -1,7 +1,7 @@
 <script lang="ts">
   import { preview } from "./preview";
   import { Play, ListPlus, X } from "@lucide/svelte";
-  import { clock, position, type Video } from "./state.svelte";
+  import { clock, position, channelFromVideo, db, fetchChannel, type Video } from "./state.svelte";
 
   let {
     v,
@@ -20,11 +20,25 @@
   } = $props();
 
   let loaded = $state(false);
+  let hover: number | undefined;
+  function cancelPreview() { clearTimeout(hover); }
+  function prepare(event: PointerEvent) {
+    cancelPreview();
+    if (event.pointerType !== "mouse" || !v.id.endsWith("_0") || db.prefs.eco) return;
+    const network = (navigator as Navigator & {connection?: {saveData?: boolean; effectiveType?: string}}).connection;
+    if (network?.saveData || /2g|3g/.test(network?.effectiveType ?? "")) return;
+    hover = window.setTimeout(() => {
+      void fetchChannel(channelFromVideo(v)).catch(() => {});
+    }, 320);
+  }
+  $effect(() => { void v.id; return cancelPreview; });
 </script>
 
-<article style:animation-delay={index < 12 ? index * 26 + "ms" : "0ms"}>
+<article class:poster={v.id.endsWith("_0")} style:animation-delay={index < 6 ? index * 12 + "ms" : "0ms"}>
   <button
     class="card"
+    onpointerenter={prepare}
+    onpointerleave={cancelPreview}
     onclick={(e) => open(v, e.ctrlKey)}
     onauxclick={(e) => {
       if (e.button === 1) open(v, true);
@@ -46,7 +60,7 @@
       <span class="play" aria-hidden="true">
         <Play size={20} fill="currentColor" />
       </span>
-      {#if v.duration}
+      {#if !v.id.endsWith("_0") && v.duration}
         <small class="dur">{clock(v.duration)}</small>
         {#if position(v) > 2}
           <i
@@ -56,24 +70,24 @@
         {/if}
       {/if}
     </span>
-    <strong>{v.title}</strong>
+    <strong>{v.id.endsWith("_0") ? v.channel || v.title : v.title}</strong>
   </button>
 
   <div class="meta">
-    <span class="platform-tag">{v.platform}</span>
-    {#if v.channel || openChannel}
-      <span class="sep">·</span>
+    {#if v.id.endsWith("_0")}
+      <span class="channel">{v.title.slice(v.channel.length).replace(/[()]/g,"").trim() || "Список серий"}</span>
+    {:else if v.channel || openChannel}
       {#if openChannel}
         <button
           type="button"
           class="channel-btn"
-          title="Перейти на канал автора"
+          title="Список серий"
           onclick={(e) => openChannel(v, e.ctrlKey)}
           onauxclick={(e) => {
             if (e.button === 1) openChannel(v, true);
           }}
         >
-          {v.channel || "Канал автора"}
+          {v.channel || "О тайтле"}
         </button>
       {:else}
         <span class="channel">{v.channel}</span>
@@ -94,10 +108,16 @@
 </article>
 
 <style>
+  .poster .thumb { aspect-ratio: 2 / 3; border-radius: 12px; }
+  .poster .thumb img { object-position: center 20%; }
+  .poster .dur { display: none; }
+  .poster .meta { margin-top: 2px; }
+  .poster .channel { color: var(--dim); }
+  article:focus-within .quick { opacity: 1; pointer-events: auto; }
   article {
     min-width: 0;
     position: relative;
-    animation: enter 240ms var(--ease-out) backwards;
+    animation: enter 155ms var(--ease-out) backwards;
   }
 
   .card {
@@ -238,17 +258,6 @@
     font-size: 12px;
     font-weight: 500;
     min-width: 0;
-  }
-
-  .platform-tag {
-    color: var(--soft);
-    font-weight: 600;
-    flex: none;
-  }
-
-  .sep {
-    color: var(--muted);
-    flex: none;
   }
 
   .channel,

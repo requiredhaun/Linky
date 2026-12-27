@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
@@ -29,10 +29,11 @@ fn fix_url(raw: &str) -> String {
 }
 
 fn yani_poster(p: &Value) -> String {
-    [&p["big"], &p["medium"], &p["fullsize"], &p["small"]]
+    [&p["medium"], &p["big"], &p["small"], &p["fullsize"]]
         .into_iter()
-        .find_map(Value::as_str)
+        .filter_map(Value::as_str)
         .map(fix_url)
+        .find(|url| !url.is_empty())
         .unwrap_or_default()
 }
 
@@ -42,7 +43,7 @@ pub fn parse_yani_card(r: &Value) -> Option<Video> {
     if name.is_empty() {
         return None;
     }
-    let year = r["year"].as_u64();
+    let year = r["year"].as_u64().filter(|y| *y > 0);
     let kind = r["type"]["shortname"]
         .as_str()
         .or(r["type"]["name"].as_str())
@@ -79,7 +80,7 @@ pub async fn search_yani(
     count: usize,
     page: usize,
 ) -> Result<Vec<Video>> {
-    let offset = page.saturating_sub(1) * count;
+    let offset = page.saturating_sub(1).saturating_mul(count);
     let res: Value = client
         .get("https://api.yani.tv/search")
         .header("User-Agent", UA)
@@ -119,25 +120,18 @@ pub async fn catalog(
             .error_for_status()?
             .json()
             .await?;
-        let arr = res["data"].as_array().cloned().unwrap_or_default();
-        return Ok(arr
-            .iter()
+        return Ok(res["data"].as_array().into_iter().flatten()
             .filter_map(crate::providers::parse_anime_release_card)
             .collect());
     }
-    let offset = (page - 1) * count;
+    let offset = (page - 1).saturating_mul(count);
     let mut query: Vec<(&str, String)> = vec![
         ("offset", offset.to_string()),
         ("limit", count.to_string()),
     ];
-    match sort {
-        "views" => query.push(("sort", "views".into())),
-        "year" => query.push(("sort", "year".into())),
-        "ongoing" => {
-            query.push(("status", "ongoing".into()));
-            query.push(("sort", "views".into()));
-        }
-        _ => query.push(("sort", "top".into())),
+    query.push(("sort", "top".into()));
+    if matches!(sort, "ongoing" | "released") {
+        query.push(("status", sort.into()));
     }
     let res: Value = client
         .get("https://api.yani.tv/anime")
@@ -301,12 +295,12 @@ fn parse_viewing_order(detail: &Value) -> Vec<SeasonInfo> {
     seasons
 }
 
-static YANI_CACHE: LazyLock<Mutex<Vec<(String, Instant, Value, Vec<Value>)>>> =
+static YANI_CACHE: LazyLock<Mutex<Vec<(String, Instant, Arc<Value>, Arc<Vec<Value>>)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static KODIK_ENDPOINTS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-async fn fetch_yani_bundle(client: &Client, aid: &str) -> Result<(Value, Vec<Value>)> {
+async fn fetch_yani_bundle(client: &Client, aid: &str) -> Result<(Arc<Value>, Arc<Vec<Value>>)> {
     {
         let mut cache = YANI_CACHE.lock().unwrap();
         cache.retain(|(_, at, _, _)| at.elapsed() < Duration::from_secs(180));
@@ -314,28 +308,22 @@ async fn fetch_yani_bundle(client: &Client, aid: &str) -> Result<(Value, Vec<Val
             return Ok((detail.clone(), videos.clone()));
         }
     }
-    let (detail_res, videos_res) = tokio::join!(
-        client
-            .get(format!("https://api.yani.tv/anime/{aid}"))
+    async fn get(client: &Client, url: String) -> Result<Value> {
+        let mut data = client.get(url)
             .header("User-Agent", UA)
             .header("Accept", "application/json")
-            .send(),
-        client
-            .get(format!("https://api.yani.tv/anime/{aid}/videos"))
-            .header("User-Agent", UA)
-            .header("Accept", "application/json")
-            .send()
+            .send().await?.error_for_status()?.json::<Value>().await?;
+        Ok(data.get_mut("response").map(Value::take).unwrap_or_default())
+    }
+    let (info, list) = tokio::join!(
+        get(client, format!("https://api.yani.tv/anime/{aid}")),
+        get(client, format!("https://api.yani.tv/anime/{aid}/videos"))
     );
-    let detail_json: Value = detail_res?.error_for_status()?.json().await?;
-    let detail = detail_json["response"].clone();
-    let videos_json: Value = match videos_res {
-        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
-        _ => Value::Null,
+    let detail = Arc::new(info?);
+    let videos_arr = match list? {
+        Value::Array(items) => Arc::new(items),
+        _ => bail!("Источник не вернул список серий. Попробуйте ещё раз."),
     };
-    let videos_arr = videos_json["response"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
     if !videos_arr.is_empty() {
         let mut cache = YANI_CACHE.lock().unwrap();
         cache.retain(|(k, _, _, _)| k != aid);
@@ -817,7 +805,6 @@ pub async fn yani_resolve(
         }
     }
 
-    proxy.prefetch(&primary_hls);
     Ok(json!({
         "hls": primary_hls,
         "hls_levels": hls_levels,
@@ -837,4 +824,10 @@ pub async fn yani_resolve(
         "thumbnail": poster,
         "duration": target_item["duration"].as_f64().unwrap_or(0.0)
     }))
+}
+
+#[test]
+fn anime_poster_falls_back_when_medium_is_missing() {
+    let poster = json!({"medium":"", "big":"//example.org/large.jpg"});
+    assert_eq!(yani_poster(&poster), "https://example.org/large.jpg");
 }

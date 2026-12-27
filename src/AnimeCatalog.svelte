@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { invoke } from "@tauri-apps/api/core";
+  import { catalog, categories } from "./catalog";
   import { Search, ArrowRight, X, RefreshCw, ChevronDown } from "@lucide/svelte";
   import Card from "./Card.svelte";
   import { key, lookup, type Video } from "./state.svelte";
@@ -15,15 +15,8 @@
     openChannel: (v: Video, tab?: boolean) => void;
   } = $props();
 
-  const categories = [
-    { id: "top", label: "Топ рейтинга" },
-    { id: "views", label: "Популярные" },
-    { id: "ongoing", label: "Онгоинги" },
-    { id: "year", label: "Новинки года" },
-    { id: "aniliberty", label: "AniLiberty" },
-  ] as const;
 
-  let sort = $state<string>("top");
+  let sort = $state<string>(categories[0].id);
   let query = $state("");
   let activeQuery = $state("");
   let items = $state<Video[]>([]);
@@ -37,9 +30,9 @@
 
   async function load(p = 1, refresh = false) {
     const run = ++runId;
+    error = "";
     if (p === 1) {
       loading = true;
-      error = "";
       hasMore = true;
     } else {
       loadingMore = true;
@@ -47,17 +40,16 @@
     try {
       const batch = activeQuery
         ? await lookup("Аниме", activeQuery, 24, refresh, false, p)
-        : await invoke<Video[]>("anime_catalog", {
-            sort,
-            page: p,
-            count: 24,
+        : await catalog(sort, p, refresh, saved => {
+            if (runId === run) items = saved;
           });
       if (run !== runId) return;
+      const unique = [...new Map(batch.map(v => [key(v),v])).values()];
       if (p === 1) {
-        items = batch;
+        items = unique;
       } else {
         const seen = new Set(items.map(key));
-        const fresh = batch.filter((v) => !seen.has(key(v)));
+        const fresh = unique.filter((v) => !seen.has(key(v)));
         if (!fresh.length) {
           hasMore = false;
         } else {
@@ -101,7 +93,7 @@
 
   $effect(() => {
     const el = sentinel;
-    if (!el || !hasMore) return;
+    if (!el || !hasMore || error || loading || loadingMore) return;
     const root = el.closest("main");
     const obs = new IntersectionObserver(
       (entries) => {
@@ -124,9 +116,9 @@
 </script>
 
 <div class="anime-head">
-  <span class="eyebrow">YUMMYANIME · ANILIBERTY · KODIK</span>
+
   <div class="row heading">
-    <h1>Каталог <em>Аниме</em></h1>
+    <h1>Каталог аниме</h1>
     <button
       class="icon"
       class:loading={loading && items.length > 0}
@@ -143,7 +135,7 @@
   <Search size={18} />
   <input
     bind:value={query}
-    placeholder="Поиск среди 10 000+ аниме (рус. или англ.)…"
+    placeholder="Название на русском или английском…"
     aria-label="Поиск аниме"
   />
   {#if query || activeQuery}
@@ -171,7 +163,7 @@
 {#if error}
   <div class="notice-bar">
     <span>{error}</span>
-    <button class="primary" onclick={() => load(1, true)}>Повторить</button>
+    <button class="primary" onclick={() => load(items.length ? pageNum + 1 : 1, true)}>Повторить</button>
   </div>
 {/if}
 
@@ -233,14 +225,6 @@
 <style>
   .anime-head {
     margin-bottom: 18px;
-  }
-  .eyebrow {
-    display: inline-block;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.14em;
-    color: var(--muted);
-    margin-bottom: 6px;
   }
   .more-wrap {
     margin-top: -16px;

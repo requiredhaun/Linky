@@ -618,7 +618,7 @@ main {
 .hero {
   position: relative;
   isolation: isolate;
-  min-height: clamp(245px, 24vw, 336px);
+  min-height: clamp(208px, 20vw, 270px);
   margin: -28px -32px 24px;
   padding: 34px 32px 28px;
   display: flex;
@@ -650,12 +650,12 @@ main {
 }
 
 .hero h1 {
-  font-size: clamp(64px, 6.6vw, 88px);
+  font-size: clamp(30px, 3.85vw, 66px);
   line-height: 1.05;
   letter-spacing: -0.06em;
   font-weight: 850;
   margin: 0 0 22px;
-  transform: scaleX(1.07);
+  transform: none;
   transform-origin: left;
   position: relative;
   z-index: 2;
@@ -1113,49 +1113,6 @@ dialog .primary {
   color: var(--text);
 }
 
-/* Mix choice buttons inside dialog */
-.mix-choice {
-  width: 100%;
-  height: auto;
-  justify-content: flex-start;
-  padding: 16px;
-  text-align: left;
-  gap: 14px;
-  white-space: normal;
-  margin-top: 8px;
-  background: var(--control);
-  border-radius: 10px;
-}
-
-.mix-choice svg {
-  color: var(--mint);
-  flex: none;
-}
-
-.mix-choice span {
-  display: grid;
-  gap: 4px;
-}
-
-.mix-choice b {
-  font-size: 15px;
-  color: var(--text);
-}
-
-.mix-choice small {
-  font-weight: 500;
-  line-height: 1.45;
-}
-
-.mix-choice:hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.mix-choice:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
 /* Keyframes */
 @keyframes enter {
   from {
@@ -1309,20 +1266,24 @@ dialog .primary {
 .shell.compact main { height: 100%; overflow: hidden; border-radius: 0; }
 .shell.compact .page { padding: 0; animation: none; }
 
-.platforms button.join-room {
-  color: var(--mint);
-  position: relative;
-  z-index: 2;
-}
-dialog .room-key {
-  font: 650 18px "Cascadia Mono", Consolas, monospace;
-  text-transform: uppercase;
-  letter-spacing: .12em;
-  color: var(--mint);
-}
-dialog .room-note {
-  display:block;
-  margin-top:14px;
-  color:var(--dim);
-}
 dialog [role="alert"] { color:#ffb6b0; }
+
+/* Poster shelves */
+.grid:has(.poster) {
+  grid-template-columns: repeat(auto-fill,minmax(min(100%,165px),1fr));
+  gap: 24px 18px;
+}
+.dense .grid:has(.poster) {
+  grid-template-columns: repeat(auto-fill,minmax(min(100%,140px),1fr));
+}
+.hero .platforms { max-width: 56%; gap: 12px 18px; z-index: 1; }
+.hero .platforms button { color: var(--dim); }
+.hero .platforms button:hover { color: var(--mint); }
+.hero .search { background: #191c1b; box-shadow: inset 0 0 0 1px #ffffff12; }
+.hero .search:focus-within { box-shadow: inset 0 0 0 1px var(--mint); }
+.grid:has(.poster) .thumb { background: linear-gradient(135deg,#223931,#171d1c 70%); }
+
+.hero h1 em { color: var(--mint); font-style: normal; }
+
+.hero .platforms button.join-room { color: var(--mint); }
+dialog .room-key { font: 650 18px Consolas, monospace; text-transform: uppercase; letter-spacing: .12em; color: var(--mint); }
